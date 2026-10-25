@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FLUXA Connector</string>
+    <string name="notification_channel_name">FLUXA Connector Service</string>
+    <string name="notification_channel_desc">Maintains 24/7 background sync with FLUXA Cloud</string>
+    <string name="service_running_title">FLUXA Connector Active</string>
+    <string name="service_running_content">Listening for cloud print jobs</string>
+</resources>

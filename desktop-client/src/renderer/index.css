@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #06070b;
+  --bg-surface-primary: #0b0e17;
+  --bg-surface-elevated: #111624;
+  --bg-surface-hover: #181f33;
+  --border-subtle: #1c2438;
+  --border-focus: #22d3ee;
+  --accent-cyan: #22d3ee;
+  --accent-emerald: #10b981;
+  --accent-amber: #f59e0b;
+  --accent-rose: #f43f5e;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  user-select: none;
+  background-color: #06070b;
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(11, 14, 23, 0.5);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(28, 36, 56, 0.8);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.4);
+}
+
+/* Glassmorphic Utilities */
+.glass-panel {
+  background: rgba(17, 22, 36, 0.7);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(28, 36, 56, 0.9);
+}
+
+.glass-panel-hover:hover {
+  background: rgba(24, 31, 51, 0.85);
+  border-color: rgba(34, 211, 238, 0.35);
+  transition: all 0.15s ease-out;
+}
+
+/* Subtle Breathing Glow Animations */
+@keyframes pulse-glow-cyan {
+  0%, 100% {
+    box-shadow: 0 0 15px rgba(34, 211, 238, 0.15);
+  }
+  50% {
+    box-shadow: 0 0 25px rgba(34, 211, 238, 0.35);
+  }
+}
+
+@keyframes pulse-glow-emerald {
+  0%, 100% {
+    box-shadow: 0 0 15px rgba(16, 185, 129, 0.15);
+  }
+  50% {
+    box-shadow: 0 0 25px rgba(16, 185, 129, 0.35);
+  }
+}
+
+.glow-cyan {
+  animation: pulse-glow-cyan 3s infinite ease-in-out;
+}
+
+.glow-emerald {
+  animation: pulse-glow-emerald 3s infinite ease-in-out;
+}
+
+/* Shimmer Progress Effect */
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.animate-shimmer {
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.2) 25%, rgba(34, 211, 238, 0.8) 50%, rgba(34, 211, 238, 0.2) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 2s infinite linear;
+}

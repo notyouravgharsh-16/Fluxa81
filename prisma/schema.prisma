@@ -1,0 +1,1321 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model AiAnalyticsSnapshot {
+  id             String        @id @default(cuid())
+  organizationId String?
+  periodStart    DateTime
+  periodEnd      DateTime
+  metrics        Json
+  createdAt      DateTime      @default(now())
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, periodStart])
+}
+
+model AiAuditLog {
+  id             String        @id @default(cuid())
+  organizationId String?
+  actorUserId    String?
+  requestId      String?
+  action         String
+  severity       AuditSeverity @default(INFO)
+  metadata       Json?
+  createdAt      DateTime      @default(now())
+  user           User?         @relation(fields: [actorUserId], references: [id])
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+  aiRequest      AiRequest?    @relation(fields: [requestId], references: [id])
+
+  @@index([action])
+  @@index([actorUserId, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([requestId, createdAt])
+  @@index([severity])
+}
+
+model AiConfiguration {
+  id                 String       @id @default(cuid())
+  organizationId     String       @unique
+  defaultProviderId  String?
+  defaultModelId     String?
+  isEnabled          Boolean      @default(false)
+  streamingEnabled   Boolean      @default(false)
+  timeoutMs          Int          @default(30000)
+  retryCount         Int          @default(2)
+  rateLimitPerMinute Int          @default(60)
+  secretPolicy       Json?
+  featureFlags       Json?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime                    @updatedAt
+  aiModel            AiModel?     @relation(fields: [defaultModelId], references: [id])
+  provider         AiProvider?  @relation(fields: [defaultProviderId], references: [id])
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model AiModel {
+  id                String             @id @default(cuid())
+  providerId        String
+  key               String
+  name              String
+  status            AiModelStatus      @default(ACTIVE)
+  contextWindow     Int?
+  supportsStreaming Boolean            @default(false)
+  inputModalities   Json?
+  outputModalities  Json?
+  metadata          Json?
+  createdAt         DateTime           @default(now())
+  updatedAt          DateTime                    @updatedAt
+  deletedAt         DateTime?
+  aiConfiguration   AiConfiguration[]
+  aiProvider        AiProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  aiRequest         AiRequest[]
+  aiUsageStatistic  AiUsageStatistic[]
+
+  @@unique([providerId, key])
+  @@index([deletedAt])
+  @@index([providerId, status])
+}
+
+model AiPrintRecommendation {
+  id                       String                     @id @default(cuid())
+  organizationId           String
+  printJobId               String?
+  printJobFileId           String?
+  documentAnalysisId       String?
+  aiRequestId              String?
+  status                   AiRecommendationStatus     @default(ACTIVE)
+  recommendedPaperSize     String?
+  recommendedDuplex        Boolean?
+  recommendedColor         Boolean?
+  recommendedOrientation   String?
+  recommendedQuality       String?
+  recommendedScaling       String?
+  costOptimization         Json?
+  inkOptimization          Json?
+  paperSavings             Json?
+  environmentalImpact      Json?
+  confidenceScore          Float?
+  explanations             Json
+  createdByUserId          String?
+  acceptedAt               DateTime?
+  rejectedAt               DateTime?
+  createdAt                DateTime                   @default(now())
+  updatedAt          DateTime                    @updatedAt
+  aiRequest                AiRequest? @relation(fields: [aiRequestId], references: [id])
+  user                     User? @relation(fields: [createdByUserId], references: [id])
+  documentAnalysis         DocumentAnalysis?          @relation(fields: [documentAnalysisId], references: [id])
+  organization             Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJobFile             PrintJobFile?              @relation(fields: [printJobFileId], references: [id])
+  printJob                 PrintJob?                  @relation(fields: [printJobId], references: [id])
+  aiRecommendationFeedback AiRecommendationFeedback[]
+
+  @@index([organizationId, status, createdAt])
+  @@index([printJobFileId, createdAt])
+  @@index([printJobId, createdAt])
+}
+
+model AiPromptTemplate {
+  id             String                 @id @default(cuid())
+  organizationId String?
+  key            String
+  name           String
+  description    String?
+  status         AiPromptTemplateStatus @default(DRAFT)
+  version        Int                    @default(1)
+  template       String
+  variables      Json?
+  metadata       Json?
+  createdAt      DateTime               @default(now())
+  updatedAt          DateTime                    @updatedAt
+  archivedAt     DateTime?
+  organization   Organization?          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  aiRequest      AiRequest[]
+
+  @@unique([organizationId, key, version])
+  @@index([organizationId, status])
+}
+
+model AiProvider {
+  id                String @id @default(cuid())
+  organizationId    String?
+  key               String
+  name              String
+  status            AiProviderStatus   @default(INACTIVE)
+  baseUrl           String?
+  defaultTimeoutMs  Int                @default(30000)
+  defaultRetryCount Int                @default(2)
+  supportsStreaming Boolean            @default(false)
+  metadata          Json?
+  createdAt         DateTime           @default(now())
+  updatedAt          DateTime                    @updatedAt
+  deletedAt         DateTime?
+  aiConfiguration   AiConfiguration[]
+  models AiModel[]
+  organization      Organization?      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  aiProviderHealth  AiProviderHealth[]
+  aiRequest         AiRequest[]
+  aiUsageStatistic  AiUsageStatistic[]
+
+  @@unique([organizationId, key])
+  @@index([deletedAt])
+  @@index([organizationId, status])
+}
+
+model AiProviderHealth {
+  id             String @id @default(cuid())
+  providerId     String
+  organizationId String?
+  status         AiHealthStatus @default(UNKNOWN)
+  latencyMs      Int?
+  checkedAt      DateTime       @default(now())
+  message        String?
+  metadata       Json?
+  organization   Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider     AiProvider     @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, checkedAt])
+  @@index([providerId, checkedAt])
+  @@index([status, checkedAt])
+}
+
+model AiRecommendationFeedback {
+  id                    String @id @default(cuid())
+  recommendationId      String
+  actorUserId           String?
+  accepted              Boolean
+  reason                String?
+  createdAt             DateTime              @default(now())
+  user                  User? @relation(fields: [actorUserId], references: [id])
+  aiPrintRecommendation AiPrintRecommendation @relation(fields: [recommendationId], references: [id], onDelete: Cascade)
+
+  @@index([actorUserId, createdAt])
+  @@index([recommendationId, createdAt])
+}
+
+model AiRequest {
+  id                    String                  @id @default(cuid())
+  organizationId        String
+  actorUserId           String?
+  providerId            String?
+  modelId               String?
+  promptTemplateId      String?
+  featureKey            String
+  status                AiRequestStatus         @default(QUEUED)
+  requestHash           String
+  inputTokens           Int                     @default(0)
+  outputTokens          Int                     @default(0)
+  totalTokens           Int                     @default(0)
+  timeoutMs             Int
+  retryCount            Int
+  attempts              Int                     @default(0)
+  streamRequested       Boolean                 @default(false)
+  metadata              Json?
+  errorCode             String?
+  errorMessage          String?
+  startedAt             DateTime?
+  completedAt           DateTime?
+  createdAt             DateTime                @default(now())
+  aiAuditLog            AiAuditLog[]
+  aiPrintRecommendation AiPrintRecommendation[]
+  user                  User? @relation(fields: [actorUserId], references: [id])
+  aiModel               AiModel? @relation(fields: [modelId], references: [id])
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  aiPromptTemplate      AiPromptTemplate? @relation(fields: [promptTemplateId], references: [id])
+  aiProvider            AiProvider? @relation(fields: [providerId], references: [id])
+  aiResponse            AiResponse[]
+  ocrJob                OcrJob[]
+
+  @@index([actorUserId, createdAt])
+  @@index([featureKey, createdAt])
+  @@index([modelId, createdAt])
+  @@index([organizationId, status, createdAt])
+  @@index([providerId, createdAt])
+}
+
+model AiResponse {
+  id           String    @id @default(cuid())
+  requestId    String
+  responseHash String
+  finishReason String?
+  latencyMs    Int?
+  metadata     Json?
+  createdAt    DateTime  @default(now())
+  aiRequest    AiRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId, createdAt])
+}
+
+model AiUsageStatistic {
+  id             String @id @default(cuid())
+  organizationId String?
+  providerId     String?
+  modelId        String?
+  featureKey     String
+  periodStart    DateTime
+  periodEnd      DateTime
+  requestCount   Int           @default(0)
+  successCount   Int           @default(0)
+  failureCount   Int           @default(0)
+  inputTokens    Int           @default(0)
+  outputTokens   Int           @default(0)
+  totalTokens    Int           @default(0)
+  estimatedCost  Decimal?      @db.Decimal(12, 4)
+  createdAt      DateTime      @default(now())
+  updatedAt          DateTime                    @updatedAt
+  model        AiModel?      @relation(fields: [modelId], references: [id])
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider     AiProvider?   @relation(fields: [providerId], references: [id])
+
+  @@unique([organizationId, providerId, modelId, featureKey, periodStart])
+  @@index([organizationId, periodStart])
+  @@index([providerId, periodStart])
+}
+
+model AuditLog {
+  id             String        @id @default(cuid())
+  organizationId String?
+  actorUserId    String?
+  action         String
+  entityType     String?
+  entityId       String?
+  severity       AuditSeverity @default(INFO)
+  metadata       Json?
+  ipAddress      String?
+  userAgent      String?
+  requestId      String?
+  createdAt      DateTime      @default(now())
+  user           User?         @relation(fields: [actorUserId], references: [id])
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([action])
+  @@index([actorUserId, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([severity])
+}
+
+model AutomationExecution {
+  id             String @id @default(cuid())
+  organizationId String
+  ruleId         String
+  printJobId     String?
+  status         AutomationExecutionStatus @default(QUEUED)
+  triggeredBy    String?
+  error          String?
+  logs           Json?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime                  @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organization   Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJob       PrintJob?                 @relation(fields: [printJobId], references: [id])
+  automationRule AutomationRule            @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, createdAt])
+  @@index([ruleId, status])
+}
+
+model AutomationRule {
+  id                  String @id @default(cuid())
+  organizationId      String
+  name                String
+  description         String?
+  status              AutomationRuleStatus  @default(ACTIVE)
+  triggerType         AutomationTriggerType
+  conditions          Json
+  actions             Json
+  priority            Int                   @default(100)
+  rateLimitPerHour    Int                   @default(120)
+  lastRunAt           DateTime?
+  createdByUserId     String?
+  createdAt           DateTime              @default(now())
+  updatedAt          DateTime                    @updatedAt
+  archivedAt          DateTime?
+  executions AutomationExecution[]
+  user                User? @relation(fields: [createdByUserId], references: [id])
+  organization        Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, triggerType])
+  @@index([priority])
+}
+
+model Connector {
+  id                 String              @id @default(cuid())
+  organizationId     String
+  name               String
+  hostname           String?
+  ipAddress          String?
+  version            String?
+  status             ConnectorStatus     @default(OFFLINE)
+  lastSeenAt         DateTime            @default(now())
+  apiKeyId           String?             @unique
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organizationApiKey OrganizationApiKey? @relation(fields: [apiKeyId], references: [id])
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printer            Printer[]
+
+  @@index([organizationId, status])
+}
+
+model CustomerActivity {
+  id             String @id @default(cuid())
+  organizationId String
+  userId         String
+  printJobId     String?
+  action         String
+  description    String
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJob       PrintJob?    @relation(fields: [printJobId], references: [id])
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId, createdAt])
+  @@index([printJobId])
+}
+
+model CustomerNotification {
+  id             String @id @default(cuid())
+  organizationId String
+  userId         String
+  printJobId     String?
+  title          String
+  message        String
+  status         CustomerNotificationStatus @default(UNREAD)
+  createdAt      DateTime                   @default(now())
+  readAt         DateTime?
+  organization   Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJob       PrintJob?                  @relation(fields: [printJobId], references: [id], onDelete: Cascade)
+  user           User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId, status, createdAt])
+  @@index([printJobId])
+}
+
+model DesktopConnectorInstaller {
+  id           String @id @default(cuid())
+  version      String
+  downloadUrl  String
+  fileSize     String?
+  releaseNotes String?
+  sha256       String?
+  isActive     Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt          DateTime                    @updatedAt
+
+  @@index([isActive])
+}
+
+model DocumentAnalysis {
+  id                        String @id @default(cuid())
+  organizationId            String
+  ocrJobId                  String?                 @unique
+  printJobFileId            String?
+  summary                   String
+  pageCount                 Int?
+  orientation               String?
+  paperSize                 String?
+  language                  String?
+  colorUsage                Json?
+  blankPageCount            Int                     @default(0)
+  duplicatePageCount        Int                     @default(0)
+  imageQuality              DocumentImageQuality    @default(UNKNOWN)
+  estimatedInkUsage         Json?
+  estimatedPrintCost        Decimal?                @db.Decimal(10, 2)
+  estimatedPrintTimeSeconds Int?
+  fileHealth                DocumentFileHealth      @default(UNKNOWN)
+  report                    Json?
+  createdAt                 DateTime                @default(now())
+  updatedAt          DateTime                    @updatedAt
+  aiPrintRecommendation     AiPrintRecommendation[]
+  ocrJob                    OcrJob?                 @relation(fields: [ocrJobId], references: [id])
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJobFile              PrintJobFile? @relation(fields: [printJobFileId], references: [id])
+
+  @@index([fileHealth, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([printJobFileId, createdAt])
+}
+
+model FeatureModule {
+  id                        String                      @id @default(cuid())
+  key                       String                      @unique
+  name                      String
+  description               String?
+  isCore                    Boolean                     @default(false)
+  isEnabledByDefault        Boolean                     @default(false)
+  createdAt                 DateTime                    @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organizationFeatureModule OrganizationFeatureModule[]
+}
+
+model Membership {
+  id             String           @id @default(cuid())
+  organizationId String
+  userId         String
+  roleId         String
+  status         MembershipStatus @default(ACTIVE)
+  createdAt      DateTime         @default(now())
+  updatedAt          DateTime                    @updatedAt
+  deletedAt      DateTime?
+  defaultPrinterId String?
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role           Role             @relation(fields: [roleId], references: [id])
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([organizationId, status])
+  @@index([roleId])
+  @@index([userId, status])
+  @@index([organizationId, defaultPrinterId])
+}
+
+model MembershipInvitation {
+  id                                               String @id @default(cuid())
+  organizationId                                   String
+  email                                            String
+  roleId                                           String
+  tokenHash                                        String           @unique
+  status                                           InvitationStatus @default(PENDING)
+  invitedByUserId                                  String?
+  acceptedByUserId                                 String?
+  acceptedAt                                       DateTime?
+  revokedAt                                        DateTime?
+  expiresAt                                        DateTime
+  createdAt                                        DateTime         @default(now())
+  updatedAt          DateTime                    @updatedAt
+  acceptedByUser User?            @relation("MembershipInvitation_acceptedByUserIdToUser", fields: [acceptedByUserId], references: [id])
+  invitedByUser User?            @relation("MembershipInvitation_invitedByUserIdToUser", fields: [invitedByUserId], references: [id])
+  organization                                     Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role                                             Role             @relation(fields: [roleId], references: [id])
+
+  @@index([email, status])
+  @@index([expiresAt])
+  @@index([organizationId, status])
+  @@index([roleId])
+}
+
+model Notification {
+  id             String               @id @default(cuid())
+  organizationId String?
+  userId         String?
+  audience       NotificationAudience @default(USER)
+  type           NotificationType
+  status         NotificationStatus   @default(UNREAD)
+  title          String
+  message        String
+  entityType     String?
+  entityId       String?
+  metadata       Json?
+  readAt         DateTime?
+  archivedAt     DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organization   Organization?        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User?                @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([audience, type, createdAt])
+  @@index([entityType, entityId])
+  @@index([organizationId, status, createdAt])
+  @@index([userId, status, createdAt])
+}
+
+model OcrAnalytic {
+  id                String        @id @default(cuid())
+  organizationId    String?
+  periodStart       DateTime
+  periodEnd         DateTime
+  jobCount          Int           @default(0)
+  completedCount    Int           @default(0)
+  failedCount       Int           @default(0)
+  pageCount         Int           @default(0)
+  totalFileBytes    Int           @default(0)
+  averageConfidence Float?
+  createdAt         DateTime      @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organization      Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, periodStart])
+  @@index([organizationId, periodStart])
+}
+
+model OcrAuditLog {
+  id             String        @id @default(cuid())
+  organizationId String?
+  actorUserId    String?
+  ocrJobId       String?
+  action         String
+  severity       AuditSeverity @default(INFO)
+  metadata       Json?
+  createdAt      DateTime      @default(now())
+  user           User?         @relation(fields: [actorUserId], references: [id])
+  ocrJob         OcrJob?       @relation(fields: [ocrJobId], references: [id])
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([action])
+  @@index([actorUserId, createdAt])
+  @@index([ocrJobId, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([severity])
+}
+
+model OcrJob {
+  id                String            @id @default(cuid())
+  organizationId    String
+  requestedByUserId String?
+  printJobFileId    String?
+  aiRequestId       String?
+  sourceType        OcrSourceType     @default(PRINT_JOB_FILE)
+  status            OcrJobStatus      @default(QUEUED)
+  priority          PrintJobPriority  @default(NORMAL)
+  languageHint      String?
+  requestedFeatures Json?
+  attemptCount      Int               @default(0)
+  maxAttempts       Int               @default(3)
+  timeoutMs         Int               @default(60000)
+  errorCode         String?
+  errorMessage      String?
+  queuedAt          DateTime          @default(now())
+  startedAt         DateTime?
+  completedAt       DateTime?
+  nextRetryAt       DateTime?
+  metadata          Json?
+  createdAt         DateTime          @default(now())
+  updatedAt          DateTime                    @updatedAt
+  analysis          DocumentAnalysis?
+  auditLogs         OcrAuditLog[]
+  aiRequest         AiRequest?        @relation(fields: [aiRequestId], references: [id])
+  organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printJobFile      PrintJobFile?     @relation(fields: [printJobFileId], references: [id])
+  requestedByUser   User?             @relation(fields: [requestedByUserId], references: [id])
+  documentMetadata  OcrMetadata?
+  result            OcrResult?
+
+  @@index([aiRequestId])
+  @@index([organizationId, status, queuedAt])
+  @@index([printJobFileId, createdAt])
+  @@index([requestedByUserId, createdAt])
+}
+
+model OcrMetadata {
+  id               String               @id @default(cuid())
+  ocrJobId         String               @unique
+  pageCount        Int?
+  orientation      String?
+  paperSize        String?
+  language         String?
+  colorUsage       Json?
+  blankPages       Json?
+  duplicatePages   Json?
+  imageQuality     DocumentImageQuality @default(UNKNOWN)
+  inkUsage         Json?
+  printCost        Decimal?             @db.Decimal(10, 2)
+  printTimeSeconds Int?
+  fileHealth       DocumentFileHealth   @default(UNKNOWN)
+  metadata         Json?
+  createdAt        DateTime             @default(now())
+  updatedAt          DateTime                    @updatedAt
+  ocrJob           OcrJob @relation(fields: [ocrJobId], references: [id], onDelete: Cascade)
+}
+
+model OcrResult {
+  id                   String   @id @default(cuid())
+  ocrJobId             String   @unique
+  extractedTextHash    String?
+  extractedTextPreview String?
+  confidence           Float?
+  pageResults          Json?
+  language             String?
+  providerMetadata     Json?
+  createdAt            DateTime @default(now())
+  updatedAt          DateTime                    @updatedAt
+  ocrJob               OcrJob @relation(fields: [ocrJobId], references: [id], onDelete: Cascade)
+}
+
+model Organization {
+  id                     String                      @id @default(cuid())
+  name                   String
+  slug                   String                      @unique
+  status                 OrganizationStatus          @default(ACTIVE)
+  timezone               String                      @default("UTC")
+  currency               String                      @default("USD")
+  createdAt              DateTime                    @default(now())
+  updatedAt              DateTime                    @updatedAt
+  deletedAt              DateTime?
+  aiAnalyticsSnapshots   AiAnalyticsSnapshot[]
+  aiAuditLogs            AiAuditLog[]
+  aiConfiguration        AiConfiguration?
+  aiPrintRecommendations AiPrintRecommendation[]
+  aiPromptTemplates      AiPromptTemplate[]
+  aiProviders            AiProvider[]
+  aiProviderHealths      AiProviderHealth[]
+  aiRequests             AiRequest[]
+  aiUsageStatistics      AiUsageStatistic[]
+  auditLogs              AuditLog[]
+  automationExecutions   AutomationExecution[]
+  automationRules        AutomationRule[]
+  connectors             Connector[]
+  customerActivities     CustomerActivity[]
+  customerNotifications  CustomerNotification[]
+  documentAnalyses       DocumentAnalysis[]
+  memberships            Membership[]
+  membershipInvitations  MembershipInvitation[]
+  notifications          Notification[]
+  ocrAnalytics           OcrAnalytic[]
+  ocrAuditLogs           OcrAuditLog[]
+  ocrJobs                OcrJob[]
+  apiKeys                OrganizationApiKey[]
+  featureModules         OrganizationFeatureModule[]
+  OrganizationSettings   OrganizationSettings?
+  printJobs              PrintJob[]
+  printers               Printer[]
+  savedSearches          SavedSearch[]
+  searchHistory          SearchHistory[]
+
+  @@index([deletedAt])
+  @@index([status])
+}
+
+model OrganizationApiKey {
+  id             String       @id @default(cuid())
+  organizationId String
+  key            String       @unique
+  name           String
+  lastUsedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  expiresAt      DateTime?
+  Connector      Connector?
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+}
+
+model OrganizationFeatureModule {
+  organizationId String
+  moduleId       String
+  enabled        Boolean       @default(false)
+  configuredAt   DateTime      @default(now())
+  metadata       Json?
+  module         FeatureModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, moduleId])
+  @@index([moduleId, enabled])
+}
+
+model OrganizationSettings {
+  id                 String                      @id @default(cuid())
+  organizationId     String                      @unique
+  displayName        String?
+  supportEmail       String?
+  supportPhone       String?
+  currency           String                      @default("INR")
+  bwPrice            Decimal                     @default(2.00) @db.Decimal(10, 2)
+  colorPrice         Decimal                     @default(10.00) @db.Decimal(10, 2)
+  metadata           Json?
+  createdAt          DateTime                    @default(now())
+  updatedAt          DateTime                    @updatedAt
+  latitude           Decimal?                    @db.Decimal(10, 8)
+  locationAccuracy   Float?
+  locationSource     OrganizationLocationSource?
+  locationVerifiedAt DateTime?
+  longitude          Decimal?                    @db.Decimal(11, 8)
+  organization       Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model Permission {
+  id             String           @id @default(cuid())
+  key            String           @unique
+  name           String
+  description    String?
+  scope          RoleScope
+  createdAt      DateTime         @default(now())
+  updatedAt          DateTime                    @updatedAt
+  rolePermission RolePermission[]
+
+  @@index([scope])
+}
+
+model PlatformSettings {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  value     Json
+  createdAt DateTime @default(now())
+  updatedAt          DateTime                    @updatedAt
+}
+
+model PrintJob {
+  id                  String                  @id @default(cuid())
+  organizationId      String
+  customerUserId      String?
+  assignedUserId      String?
+  printerId           String?
+  title               String
+  description         String?
+  status              PrintJobStatus          @default(DRAFT)
+  priority            PrintJobPriority        @default(NORMAL)
+  copies              Int                     @default(1)
+  color               Boolean                 @default(false)
+  duplex              Boolean                 @default(true)
+  pageCount           Int?
+  estimatedCost       Decimal?                @db.Decimal(10, 2)
+  otpCode             String?
+  otpCodeHash         String?
+  otpGeneratedAt      DateTime?
+  collectedAt         DateTime?
+  completedAt         DateTime?
+  cancelledAt         DateTime?
+  queuedAt            DateTime?
+  assignedAt          DateTime?
+  processingStartedAt DateTime?
+  pausedAt            DateTime?
+  readyAt             DateTime?
+  claimedByConnectorId String?
+  claimedAt            DateTime?
+  claimExpiresAt       DateTime?
+  claimToken           String?
+  currentPrintAttemptId String?
+  lastSpoolerJobId     String?
+  metadata            Json?
+  createdAt           DateTime                @default(now())
+  updatedAt          DateTime                    @updatedAt
+  aiRecommendations   AiPrintRecommendation[]
+  automations         AutomationExecution[]
+  activities          CustomerActivity[]
+  notifications       CustomerNotification[]
+  assignedUser        User?                   @relation("PrintJob_assignedUserIdToUser", fields: [assignedUserId], references: [id])
+  customerUser        User?                   @relation("PrintJob_customerUserIdToUser", fields: [customerUserId], references: [id], onDelete: Cascade)
+  organization        Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  printer             Printer?                @relation(fields: [printerId], references: [id])
+  events              PrintJobEvent[]
+  files               PrintJobFile[]
+  otpHistory          PrintJobOtp[]
+
+  @@index([assignedUserId, status])
+  @@index([customerUserId, createdAt])
+  @@index([organizationId, status, completedAt])
+  @@index([organizationId, status, createdAt])
+  @@index([otpCodeHash, status])
+  @@index([printerId, status])
+  @@index([priority, createdAt])
+}
+
+model PrintJobEvent {
+  id          String          @id @default(cuid())
+  printJobId  String
+  actorUserId String?
+  fromStatus  PrintJobStatus?
+  toStatus    PrintJobStatus
+  note        String?
+  metadata    Json?
+  createdAt   DateTime        @default(now())
+  actorUser   User?           @relation(fields: [actorUserId], references: [id])
+  printJob    PrintJob        @relation(fields: [printJobId], references: [id], onDelete: Cascade)
+
+  @@index([actorUserId, createdAt])
+  @@index([printJobId, createdAt])
+}
+
+model PrintJobFile {
+  id                    String                  @id @default(cuid())
+  printJobId            String
+  fileName              String
+  fileSize              Int
+  mimeType              String
+  storageKey            String?
+  checksumSha256        String?
+  storageVerifiedAt     DateTime?
+  previewUrl            String?
+  status                UploadStatus            @default(PENDING)
+  progress              Int                     @default(0)
+  validationError       String?
+  createdAt             DateTime                @default(now())
+  updatedAt          DateTime                    @updatedAt
+  aiPrintRecommendation AiPrintRecommendation[]
+  documentAnalysis      DocumentAnalysis[]
+  ocrJob                OcrJob[]
+  printJob              PrintJob                @relation(fields: [printJobId], references: [id], onDelete: Cascade)
+
+  @@index([printJobId, status])
+  @@index([storageKey])
+}
+
+model PrintJobOtp {
+  id                                       String            @id @default(cuid())
+  printJobId                               String
+  code                                     String?
+  codeHash                                 String
+  status                                   PrintJobOtpStatus @default(ACTIVE)
+  attempts                                 Int               @default(0)
+  maxAttempts                              Int               @default(5)
+  generatedByUserId                        String?
+  verifiedByUserId                         String?
+  expiresAt                                DateTime
+  verifiedAt                               DateTime?
+  revokedAt                                DateTime?
+  createdAt                                DateTime          @default(now())
+  generatedByUser                          User?             @relation("PrintJobOtp_generatedByUserIdToUser", fields: [generatedByUserId], references: [id])
+  printJob                                 PrintJob          @relation(fields: [printJobId], references: [id], onDelete: Cascade)
+  verifiedByUser                           User?             @relation("PrintJobOtp_verifiedByUserIdToUser", fields: [verifiedByUserId], references: [id])
+
+  @@index([codeHash, status, expiresAt])
+  @@index([generatedByUserId, createdAt])
+  @@index([printJobId, status, expiresAt])
+  @@index([verifiedByUserId, verifiedAt])
+}
+
+model Printer {
+  id                  String                @id @default(cuid())
+  organizationId      String
+  name                String
+  brand               String?
+  model               String?
+  driver              String?
+  location            String?
+  status              PrinterStatus         @default(ONLINE)
+  health              PrinterHealth         @default(GOOD)
+  connectionType      PrinterConnectionType @default(NETWORK_IP)
+  ipAddress           String?
+  macAddress          String?
+  isColor             Boolean               @default(true)
+  supportsDuplex      Boolean               @default(true)
+  maxPageSize         String                @default("A4")
+  maxDpi              Int?
+  printSpeedPpm       Int?
+  supportedPaperSizes String[]
+  supportedFileTypes  String[]
+  inkLevel            Json?
+  tonerLevel          Json?
+  paperLevels         Json?
+  trayInfo            Json?
+  firmwareVersion     String?
+  isDefault           Boolean               @default(false)
+  queueLength         Int                   @default(0)
+  lastSeenAt          DateTime              @default(now())
+  createdAt           DateTime              @default(now())
+  updatedAt          DateTime                    @updatedAt
+  deletedAt           DateTime?
+  connectorId         String?
+  printJobs           PrintJob[]
+  connector           Connector?            @relation(fields: [connectorId], references: [id])
+  organization        Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  assignments         PrinterAssignment[]
+
+  @@unique([organizationId, macAddress])
+  @@index([deletedAt])
+  @@index([organizationId, status, health])
+}
+
+model PrinterAssignment {
+  id             String   @id @default(cuid())
+  printerId      String
+  assignedUserId String
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [assignedUserId], references: [id], onDelete: Cascade)
+  printer        Printer  @relation(fields: [printerId], references: [id], onDelete: Cascade)
+
+  @@unique([printerId, assignedUserId])
+  @@index([assignedUserId])
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  rotatedAt DateTime?
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([userId])
+}
+
+model Role {
+  id          String                 @id @default(cuid())
+  key         String                 @unique
+  name        String
+  description String?
+  scope       RoleScope
+  isSystem    Boolean                @default(false)
+  createdAt   DateTime               @default(now())
+  updatedAt          DateTime                    @updatedAt
+  memberships Membership[]
+  invitations MembershipInvitation[]
+  permissions RolePermission[]
+
+  @@index([scope])
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  createdAt    DateTime   @default(now())
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+}
+
+model SavedSearch {
+  id             String @id @default(cuid())
+  organizationId String?
+  userId         String
+  name           String
+  query          String
+  scope          SearchScope   @default(ALL)
+  filters        Json?
+  isGlobal       Boolean       @default(false)
+  createdAt      DateTime      @default(now())
+  updatedAt          DateTime                    @updatedAt
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([userId, isGlobal])
+}
+
+model SearchHistory {
+  id             String @id @default(cuid())
+  organizationId String?
+  userId         String
+  query          String
+  scope          SearchScope   @default(ALL)
+  filters        Json?
+  resultCount    Int           @default(0)
+  createdAt      DateTime      @default(now())
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([userId, createdAt])
+}
+
+model Session {
+  id        String        @id @default(cuid())
+  userId    String
+  status    SessionStatus @default(ACTIVE)
+  userAgent String?
+  ipAddress String?
+  tokenHash String?       @unique
+  expiresAt DateTime
+  createdAt DateTime      @default(now())
+  revokedAt DateTime?
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([userId, status])
+}
+
+model User {
+  id                               String                     @id @default(cuid())
+  email                            String                     @unique
+  name                             String?
+  imageUrl                         String?
+  passwordHash                     String?
+  emailVerifiedAt                  DateTime?
+  status                           UserStatus                 @default(ACTIVE)
+  createdAt                        DateTime                   @default(now())
+  updatedAt          DateTime                    @updatedAt
+  deletedAt                        DateTime?
+  aiAuditLogs                      AiAuditLog[]
+  aiPrintRecommendations           AiPrintRecommendation[]
+  aiRecommendationFeedback         AiRecommendationFeedback[]
+  aiRequests                       AiRequest[]
+  auditLogs                        AuditLog[]
+  automationRules                  AutomationRule[]
+  customerActivities               CustomerActivity[]
+  customerNotifications            CustomerNotification[]
+  memberships                      Membership[]
+  membershipInvitations_acceptedBy MembershipInvitation[]     @relation("MembershipInvitation_acceptedByUserIdToUser")
+  membershipInvitations_invitedBy  MembershipInvitation[]     @relation("MembershipInvitation_invitedByUserIdToUser")
+  notifications                    Notification[]
+  ocrAuditLogs                     OcrAuditLog[]
+  ocrJobs                          OcrJob[]
+  assignedJobs                     PrintJob[]                 @relation("PrintJob_assignedUserIdToUser")
+  customerJobs                     PrintJob[]                 @relation("PrintJob_customerUserIdToUser")
+  printJobEvents                   PrintJobEvent[]
+  printJobOtps_generated           PrintJobOtp[]              @relation("PrintJobOtp_generatedByUserIdToUser")
+  printJobOtps_verified            PrintJobOtp[]              @relation("PrintJobOtp_verifiedByUserIdToUser")
+  printerAssignments               PrinterAssignment[]
+  refreshTokens                    RefreshToken[]
+  savedSearches                    SavedSearch[]
+  searchHistory                    SearchHistory[]
+  sessions                         Session[]
+
+  @@index([deletedAt])
+  @@index([status])
+}
+
+enum AiHealthStatus {
+  HEALTHY
+  DEGRADED
+  UNAVAILABLE
+  UNKNOWN
+}
+
+enum AiModelStatus {
+  ACTIVE
+  INACTIVE
+  DEPRECATED
+}
+
+enum AiPromptTemplateStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum AiProviderStatus {
+  ACTIVE
+  INACTIVE
+  DEGRADED
+  DISABLED
+}
+
+enum AiRecommendationStatus {
+  ACTIVE
+  ACCEPTED
+  REJECTED
+  SUPERSEDED
+}
+
+enum AiRequestStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum AuditSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum AutomationExecutionStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+enum AutomationRuleStatus {
+  ACTIVE
+  PAUSED
+  ARCHIVED
+}
+
+enum AutomationTriggerType {
+  PRINT_JOB_CREATED
+  PRINT_JOB_UPDATED
+  OCR_COMPLETED
+  DOCUMENT_ANALYZED
+  SCHEDULED
+  MANUAL
+}
+
+enum ConnectorStatus {
+  ONLINE
+  OFFLINE
+  STARTING
+  ERROR
+  DEGRADED
+}
+
+enum CustomerNotificationStatus {
+  UNREAD
+  READ
+  ARCHIVED
+}
+
+enum DocumentFileHealth {
+  HEALTHY
+  WARNING
+  CRITICAL
+  UNKNOWN
+}
+
+enum DocumentImageQuality {
+  HIGH
+  MEDIUM
+  LOW
+  UNKNOWN
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  REMOVED
+}
+
+enum NotificationAudience {
+  USER
+  ORGANIZATION
+  PLATFORM
+}
+
+enum NotificationStatus {
+  UNREAD
+  READ
+  ARCHIVED
+}
+
+enum NotificationType {
+  NEW_JOB
+  JOB_ASSIGNED
+  JOB_STATUS_UPDATED
+  OTP_GENERATED
+  JOB_COLLECTED
+  INVITATION_EVENT
+  ORGANIZATION_EVENT
+  SYSTEM_ANNOUNCEMENT
+}
+
+enum OcrJobStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+  RETRYING
+}
+
+enum OcrSourceType {
+  PRINT_JOB_FILE
+  EXTERNAL_DOCUMENT
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+  ARCHIVED
+}
+
+enum PrintJobOtpStatus {
+  ACTIVE
+  VERIFIED
+  EXPIRED
+  REVOKED
+  LOCKED
+}
+
+enum PrintJobPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum PrintJobStatus {
+  DRAFT
+  UPLOADED
+  VALIDATING
+  QUEUED
+  ASSIGNED
+  PRINTING
+  READY
+  OTP_GENERATED
+  OTP_VERIFIED
+  WAITING_FOR_PRINTER
+  PRINT_COMPLETED
+  RELEASED
+  COLLECTED
+  COMPLETED
+  CANCELLED
+  FAILED
+  CLAIMED
+  PROCESSING
+  PRINT_SUBMITTED
+  STUCK
+}
+
+enum PrinterConnectionType {
+  USB
+  WIFI
+  ETHERNET
+  BLUETOOTH
+  IPP
+  NETWORK_IP
+  CLOUD
+}
+
+enum PrinterHealth {
+  GOOD
+  WARNING
+  CRITICAL
+}
+
+enum PrinterStatus {
+  ONLINE
+  BUSY
+  OFFLINE
+  MAINTENANCE
+  ERROR
+  PAUSED
+}
+
+enum RoleScope {
+  PLATFORM
+  ORGANIZATION
+  CUSTOMER
+}
+
+enum SearchScope {
+  ALL
+  CUSTOMERS
+  ORGANIZATIONS
+  EMPLOYEES
+  JOBS
+  FILES
+  OCR
+  AI_ANALYSIS
+}
+
+enum SessionStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum UploadStatus {
+  PENDING
+  UPLOADING
+  UPLOADED
+  VALIDATING
+  READY
+  FAILED
+}
+
+enum UserStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  DELETED
+}
+
+enum OrganizationLocationSource {
+  DEVICE
+  ADDRESS
+  MAP_PIN
+  MANUAL
+}

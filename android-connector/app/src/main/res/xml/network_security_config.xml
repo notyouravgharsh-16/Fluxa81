@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP generally so dynamic local IP addresses (printers) work -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Enforce HTTPS for the known cloud backend to keep internet traffic secure -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">fluxa8.vercel.app</domain>
+    </domain-config>
+</network-security-config>

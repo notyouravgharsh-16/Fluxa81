@@ -1,0 +1,82 @@
+FLUXA INFRASTRUCTURE AUDIT REPORT
+==================================================
+1. Current FLUXA Architecture
+Next.js 15 App Router, Prisma ORM, Neon PostgreSQL backend. Authentication relies on custom Next.js session cookies mapped to a Prisma `Session` table.
+
+2. Current Neon Usage
+Extensive use of PostgreSQL features including Enums, JSON/JSONB types, UUID primary keys, and foreign keys with cascading deletes. Prisma manages the schema effectively.
+
+3. Current Document Storage Architecture
+- CRITICAL DEFICIENCY: There is no external object storage (no S3, no buckets).
+- Small files (<=4MB) are converted to Base64 `Data URL` strings on the client side (`readFileAsDataUrl`) and sent within a massive JSON payload.
+- These Base64 strings are stored directly in the PostgreSQL database within the `PrintJobFile.previewUrl` column of type `text`.
+- Files larger than 4MB are silently truncated/ignored (`previewUrl` is set to null, `storageKey` is null), resulting in data loss.
+- There are no secure download or preview API endpoints; the Base64 string is served directly to the frontend.
+
+4. Prisma Compatibility
+Fully compatible. Prisma natively supports Supabase PostgreSQL via connection strings (and transaction pooling).
+
+5. Supabase Compatibility
+High. Supabase relies on PostgreSQL 15+, which supports all schema features currently utilized by FLUXA (Enums, JSON, cascades).
+
+6. Required Database Changes
+- The database schema is fully compatible.
+- `PrintJobFile.previewUrl` and `storageKey` logic must be repurposed to store standard UUID/Paths referencing Supabase Storage objects rather than Base64 strings.
+- Existing Base64 strings in the DB must be extracted and migrated to Supabase Storage objects during the transition.
+
+7. Required Storage Changes
+- A Supabase Storage bucket (e.g., `print-jobs-private`) must be provisioned.
+- The frontend upload workflow (`customer-upload-workspace.tsx`) must be completely rewritten to utilize presigned upload URLs (direct-to-storage) instead of reading Base64 into memory.
+- The preview workflow must be updated to request short-lived presigned download URLs.
+
+8. Required Authentication Changes
+No immediate changes are required for the database migration, as FLUXA's custom Prisma session authentication can continue running on the Supabase PostgreSQL database. (Supabase Auth is not required unless a full auth migration is desired).
+
+9. Required API Changes
+- New API route: `POST /api/files/upload-url` to generate secure presigned upload URLs.
+- New API route: `GET /api/files/[fileId]/preview` to generate short-lived read URLs.
+- Modify `POST /api/customer/jobs` to validate the returned Supabase `storageKey` instead of parsing Base64 strings.
+- Implement an automated chron job/API to enforce the 24-hour (abandoned) and 48-hour (completed) retention/deletion policies on the Supabase bucket.
+
+10. Required Environment Variable Changes
+- Update `DATABASE_URL` to the Supabase connection string.
+- Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` for secure server-side bucket operations.
+
+11. Tenant Isolation Risks
+- CRITICAL: In `services/customer/customer-service.ts`, if a customer lacks an active organization membership, the system defaults to assigning them the first active organization found in the database (`prisma.organization.findFirst()`). This could allow an unaffiliated user to submit jobs to a random tenant's queue.
+- CRITICAL: The `master_developer` cookie completely bypasses all organization checks (`services/authorization/guards.ts`). A leaked token grants full access to all tenant data.
+- STORAGE: Moving to Supabase Storage requires strict API checks or Row Level Security (RLS) policies to ensure a user can only request presigned URLs for `storageKey`s belonging to their organization.
+
+12. Migration Risks
+- Data Migration Risk (Medium): Extracting Base64 strings from Neon and uploading them to Supabase Storage could fail for malformed records.
+- Downtime Risk (Low): The database schema transfer is trivial, but the storage transition requires a coordinated frontend/backend deployment.
+
+13. Estimated Migration Complexity
+HIGH. While the PostgreSQL-to-PostgreSQL database move is straightforward, replacing the Base64-in-Postgres storage mechanism with a true Object Storage architecture requires a complete rewrite of the document upload and preview workflows.
+
+14. Recommended Migration Strategy
+1. Provision the Supabase project and Storage buckets.
+2. Develop and test the new presigned URL upload/preview API routes locally against Neon.
+3. Write a data extraction script to move existing Base64 records from Neon to Supabase Storage and update the Neon `storageKey` columns.
+4. Perform the PostgreSQL data migration (pg_dump/pg_restore) from Neon to Supabase.
+5. Deploy the application with the new Supabase environment variables.
+
+15. Safe Migration Sequence
+1. Take a full backup of the Neon database.
+2. Run the Base64 extraction script on the live Neon database (moving files to Supabase Storage).
+3. Put the application into Maintenance Mode.
+4. Perform a final `pg_dump` from Neon and `pg_restore` to Supabase.
+5. Update Vercel/production environment variables.
+6. Disable Maintenance Mode.
+
+16. Rollback Strategy
+If the new storage architecture fails in production, immediately switch the `DATABASE_URL` back to Neon and rollback the Vercel deployment. Since the Neon database is not deleted, normal operations will resume (jobs created during the brief failed window will be lost).
+
+17. Features That Must Be Tested After Migration
+- PDF/Document uploads (specifically validating that files > 4MB now succeed).
+- Secure document preview by employees (validating tenant isolation).
+- Secure document preview by customers.
+- The automated 24h/48h document deletion worker.
+
+18. Should Migration Proceed?
+YES, URGENTLY. The current architecture of storing Base64 strings inside the database is unsustainable, silently drops files larger than 4MB, and will lead to rapid database bloat and degraded performance. The migration to Supabase (specifically for Supabase Storage) is a mandatory architectural correction.

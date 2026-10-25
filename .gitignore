@@ -1,0 +1,16 @@
+node_modules
+.next
+out
+dist
+build
+.env
+.env.*
+!.env.example
+.DS_Store
+coverage
+.vercel
+
+# Desktop Client Builds
+desktop-client/dist/
+desktop-client/dist-app/
+desktop-client/dist-electron/
