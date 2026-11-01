@@ -1,5 +1,6 @@
 package com.fluxa.connector.data.printer
 
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -64,7 +65,8 @@ object BluetoothPrinterFilter {
     fun isEligibleBluetoothDevice(
         majorDeviceClass: Int?,
         deviceName: String?,
-        uuidStrings: List<String>?
+        uuidStrings: List<String>?,
+        hasRenderService: Boolean = false
     ): Boolean {
         // 1. Explicitly REJECT non-printer major classes
         if (majorDeviceClass != null && majorDeviceClass in REJECTED_MAJOR_CLASSES) {
@@ -89,18 +91,20 @@ object BluetoothPrinterFilter {
             val lowerName = deviceName?.lowercase(Locale.ROOT) ?: ""
             val hasKeyword = PRINTER_KEYWORDS.any { lowerName.contains(it) }
 
-            return hasSpp || hasKeyword
+            // Require transport-level evidence and avoid name-only acceptance.
+            return (hasSpp || hasRenderService) && (hasRenderService || hasKeyword)
         }
 
         return false
     }
 
     fun isEligiblePrinter(device: BluetoothDevice): Boolean {
-        val majorClass = try {
-            device.bluetoothClass?.majorDeviceClass
+        val bluetoothClass = try {
+            device.bluetoothClass
         } catch (e: SecurityException) {
             null
         }
+        val majorClass = bluetoothClass?.majorDeviceClass
         val name = try {
             device.name
         } catch (e: SecurityException) {
@@ -111,7 +115,8 @@ object BluetoothPrinterFilter {
         } catch (e: SecurityException) {
             null
         }
-        return isEligibleBluetoothDevice(majorClass, name, uuidStrings)
+        val hasRenderService = bluetoothClass?.hasService(BluetoothClass.Service.RENDER) == true
+        return isEligibleBluetoothDevice(majorClass, name, uuidStrings, hasRenderService)
     }
 
     fun detectBrand(name: String?): String {
@@ -471,6 +476,16 @@ class AndroidPrinterDiscoveryRepository(
                         adapter.bondedDevices.orEmpty().forEach { device ->
                             if (BluetoothPrinterFilter.isEligiblePrinter(device)) {
                                 val brand = BluetoothPrinterFilter.detectBrand(device.name)
+                                val bluetoothClass = try {
+                                    device.bluetoothClass
+                                } catch (e: SecurityException) {
+                                    null
+                                }
+                                val serviceUuids = try {
+                                    device.uuids?.map { it.toString() }?.toSet().orEmpty()
+                                } catch (e: SecurityException) {
+                                    emptySet()
+                                }
                                 addOrUpdateDevice(
                                     PrinterDeviceItem(
                                         id = "bt_${device.address}",
@@ -479,7 +494,10 @@ class AndroidPrinterDiscoveryRepository(
                                         model = "Paired SPP Printer",
                                         connectionType = PrinterConnectionType.BLUETOOTH_SPP,
                                         status = PrinterStatus.ONLINE,
-                                        macAddress = device.address
+                                        macAddress = device.address,
+                                        bluetoothClassMajor = bluetoothClass?.majorDeviceClass,
+                                        bluetoothHasRenderService = bluetoothClass?.hasService(BluetoothClass.Service.RENDER) == true,
+                                        bluetoothServiceUuids = serviceUuids
                                     )
                                 )
                             }

@@ -6,6 +6,13 @@ import {
   upsertPrinterFromDiscovery,
   updatePrinterTelemetry,
 } from "@/services/printers/printer-service";
+import {
+  deriveStablePrinterIdentity,
+  extractSupportedFileTypes,
+  isSupportedPrinterHeartbeat,
+  mapHeartbeatConnectionType,
+  type HeartbeatPrinterPayload,
+} from "@/services/connector/printer-heartbeat-utils";
 import { randomBytes } from "node:crypto";
 import { createSignedFileUrl, checkFileExists } from "@/services/storage/supabase-storage";
 
@@ -63,10 +70,25 @@ const compositeHeartbeatSchema = z.object({
   status: z.enum(["ONLINE", "OFFLINE", "STARTING", "ERROR", "DEGRADED"]),
   printers: z.array(z.object({
     name: z.string().optional(),
-    macAddress: z.string(),
+    macAddress: z.string().optional(),
+    connectionType: z.enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"]).optional(),
+    brand: z.string().optional(),
+    model: z.string().optional(),
+    ipAddress: z.string().optional(),
+    discoveryId: z.string().optional(),
     status: z.enum(["ONLINE", "OFFLINE", "BUSY", "ERROR", "MAINTENANCE", "PAUSED"]),
     health: z.enum(["GOOD", "WARNING", "CRITICAL", "UNKNOWN"]).optional(),
     inkLevel: z.any().optional(),
+    capabilities: z.object({
+      protocol: z.string().optional(),
+      port: z.number().int().optional(),
+      resourcePath: z.string().optional(),
+      secure: z.boolean().optional(),
+      documentFormats: z.array(z.string()).optional(),
+      bluetoothClassMajor: z.number().int().optional(),
+      bluetoothHasRenderService: z.boolean().optional(),
+      serviceUuids: z.array(z.string()).optional(),
+    }).optional(),
   })),
 });
 
@@ -113,14 +135,27 @@ export async function processCompositeHeartbeat(organizationId: string, apiKeyId
 
   // A full connector heartbeat is a snapshot: printers previously attached to
   // this connector but absent from it are no longer live.
-  if (validated.printers.length > 0) {
-    const activeMacs = validated.printers.map((p) => p.macAddress).filter(Boolean);
-    const activeNames = validated.printers.map((p) => p.name).filter(Boolean) as string[];
+  const validPrinters: HeartbeatPrinterPayload[] = validated.printers
+    .filter((printer) => isSupportedPrinterHeartbeat(printer))
+    .filter((printer) => deriveStablePrinterIdentity(printer) !== null);
+
+  if (validated.printers.length > validPrinters.length) {
+    logger.warn("HEARTBEAT_PRINTER_REJECTED", {
+      connectorId: connector.id,
+      rejectedCount: validated.printers.length - validPrinters.length,
+    });
+  }
+
+  if (validPrinters.length > 0) {
+    const activeIds = validPrinters
+      .map((p) => deriveStablePrinterIdentity(p))
+      .filter((id): id is string => Boolean(id));
+    const activeNames = validPrinters.map((p) => p.name).filter(Boolean) as string[];
     await prisma.printer.updateMany({
       where: {
         connectorId: connector.id,
         status: { in: ["ONLINE", "BUSY", "PAUSED"] },
-        macAddress: { notIn: activeMacs },
+        ...(activeIds.length ? { macAddress: { notIn: activeIds } } : {}),
         ...(activeNames.length ? { name: { notIn: activeNames } } : {}),
       },
       data: { status: "OFFLINE" },
@@ -128,64 +163,38 @@ export async function processCompositeHeartbeat(organizationId: string, apiKeyId
   }
 
   // 2. Update Printer Telemetry
-  for (const p of validated.printers) {
+  for (const p of validPrinters) {
     try {
-      let printer = await prisma.printer.findFirst({
-        where: {
-          organizationId,
-          deletedAt: null,
-          OR: [
-            { macAddress: p.macAddress },
-            { name: p.macAddress },
-            ...(p.name ? [{ name: p.name }] : []),
-          ],
-        },
+      const stableIdentity = deriveStablePrinterIdentity(p);
+      if (!stableIdentity) continue;
+
+      const printer = await upsertPrinterFromDiscovery(organizationId, {
+        name: p.name || stableIdentity,
+        macAddress: stableIdentity,
+        connectionType: mapHeartbeatConnectionType(p.connectionType, p.capabilities?.protocol),
+        brand: p.brand,
+        model: p.model,
+        ipAddress: p.ipAddress,
+        driver: p.capabilities?.protocol,
+        supportedFileTypes: extractSupportedFileTypes(p),
       });
 
-      // If no exact MAC or name match, check if this organization has a single unassigned printer or
-      // a single printer associated with this connector that can be bound to this device telemetry
-      if (!printer) {
-        const candidatePrinters = await prisma.printer.findMany({
-          where: {
-            organizationId,
-            deletedAt: null,
-            OR: [
-              { connectorId: null },
-              { connectorId: connector.id },
-            ],
-          },
-        });
-        if (candidatePrinters.length === 1) {
-          printer = candidatePrinters[0];
-        }
-      }
-
-      if (printer) {
-        // Ensure connectorId is linked and status is updated
-        await prisma.printer.update({
-          where: { id: printer.id },
-          data: {
-            status: p.status as any,
-            health: p.health as any,
-            lastSeenAt: new Date(),
-            connectorId: connector.id,
-            macAddress: printer.macAddress || p.macAddress,
-            inkLevel: p.inkLevel,
-          }
-        });
-      } else {
-        // Heartbeats are authoritative only for devices the connector reports.
-        await upsertPrinterFromDiscovery(organizationId, {
-          name: p.name || p.macAddress,
-          macAddress: p.macAddress,
-          connectionType: "USB",
-        }).then((created) => prisma.printer.update({
-          where: { id: created.id },
-          data: { connectorId: connector.id, status: p.status as any, health: p.health as any, lastSeenAt: new Date() },
-        }));
-      }
+      await prisma.printer.update({
+        where: { id: printer.id },
+        data: {
+          status: p.status as any,
+          health: p.health as any,
+          lastSeenAt: new Date(),
+          connectorId: connector.id,
+          inkLevel: p.inkLevel,
+          ...(p.ipAddress ? { ipAddress: p.ipAddress } : {}),
+        },
+      });
     } catch (e: any) {
-      logger.error("HEARTBEAT_PRINTER_UPDATE_FAILED", { macAddress: p.macAddress, error: e?.message || String(e) });
+      logger.error("HEARTBEAT_PRINTER_UPDATE_FAILED", {
+        printerIdentity: deriveStablePrinterIdentity(p) || p.name || "unknown",
+        error: e?.message || String(e),
+      });
     }
   }
 

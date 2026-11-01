@@ -65,9 +65,11 @@ const discoveryUpsertSchema = z.object({
   name: z.string().min(1),
   brand: z.string().optional(),
   model: z.string().optional(),
+  driver: z.string().optional(),
   ipAddress: z.string().optional(),
   macAddress: z.string().min(1),
   connectionType: z.enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"]).default("NETWORK_IP"),
+  supportedFileTypes: z.array(z.string()).optional(),
 });
 
 export async function updatePrinterTelemetry(id: string, data: any) {

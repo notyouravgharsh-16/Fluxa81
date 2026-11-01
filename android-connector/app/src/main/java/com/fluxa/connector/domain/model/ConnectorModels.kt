@@ -113,7 +113,10 @@ data class PrinterDeviceItem(
     val protocol: com.fluxa.connector.domain.printer.PrinterProtocol = com.fluxa.connector.domain.printer.PrinterProtocol.AUTO,
     val documentFormats: Set<String> = emptySet(),
     val rasterWidthDots: Int = 576,
-    val secure: Boolean = false
+    val secure: Boolean = false,
+    val bluetoothClassMajor: Int? = null,
+    val bluetoothHasRenderService: Boolean = false,
+    val bluetoothServiceUuids: Set<String> = emptySet()
 )
 
 data class LogEntryItem(

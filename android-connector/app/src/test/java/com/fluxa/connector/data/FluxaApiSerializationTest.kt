@@ -1,6 +1,7 @@
 package com.fluxa.connector.data
 
 import com.fluxa.connector.data.api.model.*
+import com.fluxa.connector.data.printer.BluetoothPrinterFilter
 import com.google.gson.Gson
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,10 +20,21 @@ class FluxaApiSerializationTest {
             status = "ONLINE",
             printers = listOf(
                 PrinterHeartbeatDto(
+                    name = "Epson TM-T20",
                     macAddress = "00:11:22:33:44:55",
+                    connectionType = "BLUETOOTH",
+                    brand = "Epson",
+                    model = "TM-T20",
+                    discoveryId = "bt_00:11:22:33:44:55",
                     status = "ONLINE",
                     health = "GOOD",
-                    inkLevel = 85
+                    inkLevel = 85,
+                    capabilities = PrinterCapabilitiesDto(
+                        protocol = "ESC_POS",
+                        bluetoothClassMajor = BluetoothPrinterFilter.MAJOR_IMAGING,
+                        bluetoothHasRenderService = true,
+                        serviceUuids = listOf(BluetoothPrinterFilter.SPP_UUID_STRING)
+                    )
                 )
             )
         )
@@ -32,6 +44,9 @@ class FluxaApiSerializationTest {
         assertTrue(json.contains("\"hostname\":\"POS-Terminal-01\""))
         assertTrue(json.contains("\"status\":\"ONLINE\""))
         assertTrue(json.contains("\"macAddress\":\"00:11:22:33:44:55\""))
+        assertTrue(json.contains("\"connectionType\":\"BLUETOOTH\""))
+        assertTrue(json.contains("\"discoveryId\":\"bt_00:11:22:33:44:55\""))
+        assertTrue(json.contains("\"capabilities\""))
     }
 
     @Test
