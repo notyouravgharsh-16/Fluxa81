@@ -66,23 +66,25 @@ class PrinterDiscoveryFilterTest {
 
     // 3. Fallback for UNCATEGORIZED and MISC
     @Test
-    fun `test - accepts UNCATEGORIZED devices with standard SPP UUID`() {
+    fun `test - rejects UNCATEGORIZED devices with SPP UUID but no printer evidence`() {
         val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
             majorDeviceClass = BluetoothPrinterFilter.MAJOR_UNCATEGORIZED,
             deviceName = "Unknown Peripheral",
-            uuidStrings = listOf(sppUuidString)
+            uuidStrings = listOf(sppUuidString),
+            hasRenderService = false
         )
-        assertTrue("UNCATEGORIZED device advertising standard SPP UUID must be accepted", accepted)
+        assertFalse("SPP alone must not classify an uncategorized device as a printer", accepted)
     }
 
     @Test
-    fun `test - accepts MISC devices with standard SPP UUID`() {
+    fun `test - rejects MISC devices with standard SPP UUID but no render service or printer keyword`() {
         val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
             majorDeviceClass = BluetoothPrinterFilter.MAJOR_MISC,
             deviceName = "Peripheral 01",
-            uuidStrings = listOf(sppUuidString)
+            uuidStrings = listOf(sppUuidString),
+            hasRenderService = false
         )
-        assertTrue("MISC device advertising standard SPP UUID must be accepted", accepted)
+        assertFalse("MISC device without render service or printer keyword must be rejected", accepted)
     }
 
     @Test
@@ -111,9 +113,10 @@ class PrinterDiscoveryFilterTest {
             val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
                 majorDeviceClass = BluetoothPrinterFilter.MAJOR_UNCATEGORIZED,
                 deviceName = name,
-                uuidStrings = listOf(otherUuidString) // Does not advertise SPP UUID, but keyword matches
+                uuidStrings = listOf(sppUuidString),
+                hasRenderService = false
             )
-            assertTrue("Device named '$name' should be accepted by printer keyword heuristic", accepted)
+            assertTrue("Device named '$name' should be accepted when SPP evidence and printer keyword are present", accepted)
         }
     }
 
@@ -133,7 +136,8 @@ class PrinterDiscoveryFilterTest {
             val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
                 majorDeviceClass = BluetoothPrinterFilter.MAJOR_UNCATEGORIZED,
                 deviceName = name,
-                uuidStrings = listOf(otherUuidString)
+                uuidStrings = listOf(otherUuidString),
+                hasRenderService = false
             )
             assertFalse("Non-printer device named '$name' must be rejected", accepted)
         }
@@ -154,9 +158,21 @@ class PrinterDiscoveryFilterTest {
         val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
             majorDeviceClass = null,
             deviceName = "Mobile Thermal Receipt Printer",
-            uuidStrings = null
+            uuidStrings = null,
+            hasRenderService = false
         )
-        assertTrue("Null class device with thermal printer keyword must be accepted", accepted)
+        assertFalse("Name-only devices must not be accepted without protocol/service evidence", accepted)
+    }
+
+    @Test
+    fun `test - accepts UNCATEGORIZED device with render service and printer keyword without SPP UUID`() {
+        val accepted = BluetoothPrinterFilter.isEligibleBluetoothDevice(
+            majorDeviceClass = BluetoothPrinterFilter.MAJOR_UNCATEGORIZED,
+            deviceName = "Thermal POS Printer",
+            uuidStrings = listOf(otherUuidString),
+            hasRenderService = true
+        )
+        assertTrue("Render service with printer keyword should be accepted for uncategorized devices", accepted)
     }
 
     // 4. Brand detection heuristic

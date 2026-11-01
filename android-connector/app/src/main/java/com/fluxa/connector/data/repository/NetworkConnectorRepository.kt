@@ -36,6 +36,41 @@ class NetworkConnectorRepository(
     private val printerDiscovery: PrinterDiscoveryRepository = AndroidPrinterDiscoveryRepository(context),
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
 ) : ConnectorRepository {
+    companion object {
+        internal fun toPrinterHeartbeatDto(device: PrinterDeviceItem): PrinterHeartbeatDto {
+            return PrinterHeartbeatDto(
+                name = device.name,
+                macAddress = device.macAddress,
+                connectionType = mapConnectionType(device.connectionType),
+                brand = device.brand,
+                model = device.model,
+                ipAddress = device.ipAddress,
+                discoveryId = device.id,
+                status = device.status.name,
+                health = if (device.healthPercent >= 80) "GOOD" else if (device.healthPercent >= 40) "WARNING" else "CRITICAL",
+                inkLevel = device.inkLevelPercent,
+                capabilities = PrinterCapabilitiesDto(
+                    protocol = device.protocol.name,
+                    port = device.port,
+                    resourcePath = device.resourcePath,
+                    secure = device.secure,
+                    documentFormats = device.documentFormats.toList(),
+                    bluetoothClassMajor = device.bluetoothClassMajor,
+                    bluetoothHasRenderService = device.bluetoothHasRenderService,
+                    serviceUuids = device.bluetoothServiceUuids.toList()
+                )
+            )
+        }
+
+        private fun mapConnectionType(connectionType: PrinterConnectionType): String {
+            return when (connectionType) {
+                PrinterConnectionType.NETWORK_IP -> "NETWORK_IP"
+                PrinterConnectionType.IPP -> "IPP"
+                PrinterConnectionType.USB_OTG -> "USB"
+                PrinterConnectionType.BLUETOOTH_SPP -> "BLUETOOTH"
+            }
+        }
+    }
 
     private var api: FluxaConnectorApi
     private var downloader: FileDownloader
@@ -201,15 +236,7 @@ class NetworkConnectorRepository(
         if (!storage.isPaired()) return@withContext Result.failure(Exception("Terminal is unpaired."))
 
         return@withContext try {
-            val printerDtos = _printers.value.map {
-                PrinterHeartbeatDto(
-                    name = it.name,
-                    macAddress = it.macAddress,
-                    status = it.status.name,
-                    health = if (it.healthPercent >= 80) "GOOD" else if (it.healthPercent >= 40) "WARNING" else "CRITICAL",
-                    inkLevel = it.inkLevelPercent
-                )
-            }
+            val printerDtos = _printers.value.map { toPrinterHeartbeatDto(it) }
 
             val request = CompositeHeartbeatRequest(
                 connectorId = storage.connectorId,
@@ -269,6 +296,7 @@ class NetworkConnectorRepository(
             Result.failure(e)
         }
     }
+
 
     private fun reconcileIncomingJobs(incomingJobs: List<PrintJobItem>) {
         _jobs.update { currentList ->

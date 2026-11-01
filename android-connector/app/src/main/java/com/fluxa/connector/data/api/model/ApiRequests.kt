@@ -19,9 +19,26 @@ data class RegisterPrinterRequest(
 data class PrinterHeartbeatDto(
     @SerializedName("name") val name: String? = null,
     @SerializedName("macAddress") val macAddress: String,
+    @SerializedName("connectionType") val connectionType: String? = null,
+    @SerializedName("brand") val brand: String? = null,
+    @SerializedName("model") val model: String? = null,
+    @SerializedName("ipAddress") val ipAddress: String? = null,
+    @SerializedName("discoveryId") val discoveryId: String? = null,
     @SerializedName("status") val status: String, // "ONLINE", "OFFLINE", "BUSY", "ERROR", "MAINTENANCE", "PAUSED"
     @SerializedName("health") val health: String? = "GOOD", // "GOOD", "WARNING", "CRITICAL", "UNKNOWN"
-    @SerializedName("inkLevel") val inkLevel: Any? = null
+    @SerializedName("inkLevel") val inkLevel: Any? = null,
+    @SerializedName("capabilities") val capabilities: PrinterCapabilitiesDto? = null
+)
+
+data class PrinterCapabilitiesDto(
+    @SerializedName("protocol") val protocol: String? = null,
+    @SerializedName("port") val port: Int? = null,
+    @SerializedName("resourcePath") val resourcePath: String? = null,
+    @SerializedName("secure") val secure: Boolean? = null,
+    @SerializedName("documentFormats") val documentFormats: List<String> = emptyList(),
+    @SerializedName("bluetoothClassMajor") val bluetoothClassMajor: Int? = null,
+    @SerializedName("bluetoothHasRenderService") val bluetoothHasRenderService: Boolean? = null,
+    @SerializedName("serviceUuids") val serviceUuids: List<String> = emptyList()
 )
 
 /**

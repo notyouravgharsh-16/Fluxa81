@@ -4,6 +4,7 @@ import com.fluxa.connector.data.api.ApiClientFactory
 import com.fluxa.connector.data.api.FluxaConnectorApi
 import com.fluxa.connector.data.api.model.ClaimJobRequest
 import com.fluxa.connector.data.api.model.CompositeHeartbeatRequest
+import com.fluxa.connector.data.api.model.PrinterCapabilitiesDto
 import com.fluxa.connector.data.api.model.PrinterHeartbeatDto
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -137,10 +138,21 @@ class FluxaMockWebServerTest {
             status = "ONLINE",
             printers = listOf(
                 PrinterHeartbeatDto(
+                    name = "Epson TM-T20",
                     macAddress = "00:11:22:33:44:55",
+                    connectionType = "BLUETOOTH",
+                    brand = "Epson",
+                    model = "TM-T20",
+                    discoveryId = "bt_00:11:22:33:44:55",
                     status = "ONLINE",
                     health = "GOOD",
-                    inkLevel = 90
+                    inkLevel = 90,
+                    capabilities = PrinterCapabilitiesDto(
+                        protocol = "ESC_POS",
+                        bluetoothClassMajor = 1536,
+                        bluetoothHasRenderService = true,
+                        serviceUuids = listOf("00001101-0000-1000-8000-00805F9B34FB")
+                    )
                 )
             )
         )
@@ -158,6 +170,8 @@ class FluxaMockWebServerTest {
         val requestBody = recordedRequest.body.readUtf8()
         assertTrue(requestBody.contains("\"connectorId\":\"conn_uuid_999\""))
         assertTrue(requestBody.contains("\"macAddress\":\"00:11:22:33:44:55\""))
+        assertTrue(requestBody.contains("\"connectionType\":\"BLUETOOTH\""))
+        assertTrue(requestBody.contains("\"discoveryId\":\"bt_00:11:22:33:44:55\""))
     }
 
     @Test
