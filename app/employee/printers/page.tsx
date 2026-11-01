@@ -5,16 +5,27 @@ import { requireEmployeeContext } from "@/services/employee/employee-service";
 import { EmployeePrintersClient } from "@/components/employee/employee-printers-client";
 import { serializeData } from "@/lib/serialization";
 import { AlertCircle } from "lucide-react";
+import { cleanupStalePrinters } from "@/services/printers/printer-service";
+import { isNonPrinterHardware } from "@/services/connector/printer-heartbeat-utils";
 
 export default async function PrintersPage() {
   try {
     const { user, membership, organization } = await requireEmployeeContext();
 
+    // 0. Synchronize staleness and sanitize non-printer devices
+    await cleanupStalePrinters(organization.id);
+
     // 1. Fetch registered printers for this organization
     const printers = await prisma.printer.findMany({
       where: { organizationId: organization.id, deletedAt: null },
-      orderBy: [{ status: "asc" }, { name: "asc" }],
+      include: {
+        _count: { select: { printJobs: { where: { status: { in: ["QUEUED", "PRINTING", "WAITING_FOR_PRINTER"] } } } } },
+        connector: true,
+      },
+      orderBy: [{ status: "asc" }, { isDefault: "desc" }, { name: "asc" }],
     });
+
+    const genuinePrinters = (printers || []).filter((p) => !isNonPrinterHardware(p));
 
     // 1b. Fetch connectors for this organization
     const connectors = await prisma.connector.findMany({
@@ -58,7 +69,7 @@ export default async function PrintersPage() {
     }
 
     // 4. Prevent Client Component serialization crashes
-    const serializedPrinters = serializeData(printers);
+    const serializedPrinters = serializeData(genuinePrinters);
     const serializedJobs = serializeData(jobs);
     const serializedConnectors = serializeData(connectors);
 

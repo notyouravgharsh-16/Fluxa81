@@ -9,6 +9,7 @@ import {
 import {
   deriveStablePrinterIdentity,
   extractSupportedFileTypes,
+  isNonPrinterHardware,
   isSupportedPrinterHeartbeat,
   mapHeartbeatConnectionType,
   type HeartbeatPrinterPayload,
@@ -59,6 +60,9 @@ const registerPrinterSchema = z.object({
 
 export async function registerPrinter(organizationId: string, data: any) {
   const validated = registerPrinterSchema.parse(data);
+  if (isNonPrinterHardware(validated)) {
+    throw new Error(`Device "${validated.name}" is a non-printer peripheral and cannot be registered as a printer.`);
+  }
   return upsertPrinterFromDiscovery(organizationId, validated);
 }
 
@@ -146,7 +150,15 @@ export async function processCompositeHeartbeat(organizationId: string, apiKeyId
     });
   }
 
-  if (validPrinters.length > 0) {
+  if (validated.status === "OFFLINE" || validPrinters.length === 0) {
+    await prisma.printer.updateMany({
+      where: {
+        connectorId: connector.id,
+        status: { in: ["ONLINE", "BUSY", "PAUSED"] },
+      },
+      data: { status: "OFFLINE" },
+    });
+  } else {
     const activeIds = validPrinters
       .map((p) => deriveStablePrinterIdentity(p))
       .filter((id): id is string => Boolean(id));

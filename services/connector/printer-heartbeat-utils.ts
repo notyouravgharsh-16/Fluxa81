@@ -16,6 +16,48 @@ const REJECTED_BT_MAJOR_CLASSES = new Set<number>([
   MAJOR_TOY,
 ]);
 
+export const NON_PRINTER_KEYWORDS = [
+  "airpod",
+  "earpod",
+  "headphone",
+  "headset",
+  "earphone",
+  "buds",
+  "galaxy buds",
+  "pixel buds",
+  "wh-1000",
+  "wf-1000",
+  "beats",
+  "speaker",
+  "soundbar",
+  "audio",
+  "handsfree",
+  "hearing aid",
+  "television",
+  "smart tv",
+  "apple tv",
+  "chromecast",
+  "roku",
+  "watch",
+  "fitbit",
+  "smartwatch",
+  "keyboard",
+  "mouse",
+  "trackpad",
+  "gamepad",
+  "controller",
+];
+
+export function isNonPrinterHardware(device: {
+  name?: string | null;
+  brand?: string | null;
+  model?: string | null;
+}): boolean {
+  const text = `${device.name || ""} ${device.brand || ""} ${device.model || ""}`.toLowerCase().trim();
+  if (!text) return false;
+  return NON_PRINTER_KEYWORDS.some((keyword) => text.includes(keyword));
+}
+
 const PRINTER_KEYWORDS = [
   "print",
   "printer",
@@ -85,6 +127,10 @@ export function extractSupportedFileTypes(printer: HeartbeatPrinterPayload): str
 }
 
 export function isSupportedPrinterHeartbeat(printer: HeartbeatPrinterPayload): boolean {
+  // 1. Unconditionally reject any device matching non-printer peripheral profiles
+  if (isNonPrinterHardware(printer)) return false;
+
+  // 2. Bluetooth-specific capability and class validation
   if (printer.connectionType !== "BLUETOOTH") return true;
 
   const majorClass = printer.capabilities?.bluetoothClassMajor;

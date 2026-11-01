@@ -9,6 +9,9 @@ import { logger } from "@/services/audit/logger";
 import { hashOtp, normalizeOtp, OTP_DIGITS } from "@/services/print-jobs/otp-utils";
 import { completedAtForStatus } from "@/services/print-jobs/status-utils";
 import { resolveLivePrinter, setEmployeeDefaultPrinter } from "@/services/printers/resolver";
+import { removePrinter, reconnectPrinter, cleanupStalePrinters } from "@/services/printers/printer-service";
+import { triggerTestPrint } from "@/services/printers/test-print-service";
+import { isNonPrinterHardware } from "@/services/connector/printer-heartbeat-utils";
 
 export async function fetchLiveQueue(filters?: { status?: string; priority?: string; q?: string }) {
   const result = await listPrintQueue({
@@ -295,9 +298,104 @@ export async function releaseJobWithUpdatedSettingsAction(
 }
 
 export async function setEmployeeDefaultPrinterAction(printerId: string) {
-  const { session, organization } = await requireEmployeeContext();
-  const printer = await setEmployeeDefaultPrinter(organization.id, session.userId, printerId);
-  return { success: true, printer: serializeData(printer) };
+  try {
+    const { session, organization } = await requireEmployeeContext();
+    const printer = await setEmployeeDefaultPrinter(organization.id, session.userId, printerId);
+    return { success: true, printer: serializeData(printer) };
+  } catch (error: any) {
+    unstable_rethrow(error);
+    return { success: false, error: error.message || "Failed to set default printer" };
+  }
+}
+
+export async function testPrintAction(printerId: string) {
+  try {
+    const { session, organization, user } = await requireEmployeeContext();
+    const result = await triggerTestPrint({
+      organizationId: organization.id,
+      printerId,
+      actorUserId: session.userId,
+      employeeName: user.name || user.email,
+    });
+    return { success: true, ...result };
+  } catch (error: any) {
+    unstable_rethrow(error);
+    return { success: false, error: error.message || "Failed to trigger test print" };
+  }
+}
+
+export async function reconnectPrinterAction(printerId: string) {
+  try {
+    const { organization } = await requireEmployeeContext();
+    const result = await reconnectPrinter(organization.id, printerId);
+    return {
+      success: true,
+      status: result.status,
+      message: result.message,
+      printer: serializeData(result.printer),
+    };
+  } catch (error: any) {
+    unstable_rethrow(error);
+    return { success: false, error: error.message || "Failed to reconnect printer" };
+  }
+}
+
+export async function removePrinterAction(printerId: string) {
+  try {
+    const { session, organization } = await requireEmployeeContext();
+    const removed = await removePrinter(organization.id, printerId, session.userId);
+    return { success: true, printer: serializeData(removed) };
+  } catch (error: any) {
+    unstable_rethrow(error);
+    return { success: false, error: error.message || "Failed to remove printer" };
+  }
+}
+
+export async function fetchLivePrintersAction() {
+  try {
+    const { organization, membership } = await requireEmployeeContext();
+    await cleanupStalePrinters(organization.id);
+
+    const [printers, connectors, jobs] = await Promise.all([
+      prisma.printer.findMany({
+        where: { organizationId: organization.id, deletedAt: null },
+        include: {
+          _count: { select: { printJobs: { where: { status: { in: ["QUEUED", "PRINTING", "WAITING_FOR_PRINTER"] } } } } },
+          connector: true,
+        },
+        orderBy: [{ status: "asc" }, { isDefault: "desc" }, { name: "asc" }],
+      }),
+      prisma.connector.findMany({
+        where: { organizationId: organization.id },
+        orderBy: { lastSeenAt: "desc" },
+      }),
+      prisma.printJob.findMany({
+        where: {
+          organizationId: organization.id,
+          status: { notIn: ["CANCELLED", "FAILED"] },
+        },
+        include: {
+          customerUser: true,
+          printer: true,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 10,
+      }),
+    ]);
+
+    const genuinePrinters = (printers || []).filter((p) => !isNonPrinterHardware(p));
+
+    return {
+      success: true,
+      printers: serializeData(genuinePrinters),
+      connectors: serializeData(connectors),
+      jobs: serializeData(jobs),
+      defaultPrinterId: (membership as any)?.defaultPrinterId ?? null,
+    };
+  } catch (error: any) {
+    unstable_rethrow(error);
+    return { success: false, error: error.message || "Failed to fetch live printers" };
+  }
 }
 
 export async function submitOtpAction(otp: string) {

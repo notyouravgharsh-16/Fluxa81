@@ -3,9 +3,33 @@ import assert from "node:assert/strict";
 import {
   deriveStablePrinterIdentity,
   extractSupportedFileTypes,
+  isNonPrinterHardware,
   isSupportedPrinterHeartbeat,
   mapHeartbeatConnectionType,
 } from "./printer-heartbeat-utils";
+
+test("identifies non-printer hardware by peripheral keywords", () => {
+  assert.equal(isNonPrinterHardware({ name: "JASH JANI's AirPods Pro" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Jash Jani EarPods" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Sony WH-1000XM4" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Galaxy Buds Pro" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Bluetooth Speaker 2.0" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Apple Watch Series 9" }), true);
+  assert.equal(isNonPrinterHardware({ name: "Office LaserJet Pro" }), false);
+  assert.equal(isNonPrinterHardware({ name: "Epson TM-T88VI", brand: "Epson" }), false);
+});
+
+test("unconditionally rejects AirPods Pro across all connection types", () => {
+  const connectionTypes = ["BLUETOOTH", "USB", "NETWORK_IP", "WIFI", "ETHERNET", undefined] as const;
+  for (const connType of connectionTypes) {
+    const accepted = isSupportedPrinterHeartbeat({
+      name: "JASH JANI's AirPods Pro",
+      connectionType: connType,
+      status: "ONLINE",
+    });
+    assert.equal(accepted, false, `Failed to reject AirPods Pro with connectionType ${connType}`);
+  }
+});
 
 test("rejects bluetooth heartbeat for audio-class devices", () => {
   const accepted = isSupportedPrinterHeartbeat({
@@ -50,6 +74,25 @@ test("accepts bluetooth heartbeat with SPP and printer traits", () => {
   });
 
   assert.equal(accepted, true);
+});
+
+test("accepts genuine USB and Network printers", () => {
+  assert.equal(
+    isSupportedPrinterHeartbeat({
+      name: "HP LaserJet Pro MFP",
+      connectionType: "USB",
+      status: "ONLINE",
+    }),
+    true
+  );
+  assert.equal(
+    isSupportedPrinterHeartbeat({
+      name: "Brother HL-L2350DW",
+      connectionType: "NETWORK_IP",
+      status: "ONLINE",
+    }),
+    true
+  );
 });
 
 test("derives stable identity from macAddress then discoveryId", () => {

@@ -37,8 +37,11 @@ export async function resolveLivePrinter(input: {
 }
 
 export async function setEmployeeDefaultPrinter(organizationId: string, employeeId: string, printerId: string) {
-  const printer = await resolveLivePrinter({ organizationId, employeeId, explicitPrinterId: printerId });
-  if (!printer) throw new Error("NO_AVAILABLE_PRINTER");
+  const printer = await prisma.printer.findFirst({
+    where: { id: printerId, organizationId, deletedAt: null },
+    include: { connector: true },
+  });
+  if (!printer) throw new Error("PRINTER_NOT_FOUND");
   await prisma.membership.updateMany({
     where: { organizationId, userId: employeeId, status: "ACTIVE", deletedAt: null },
     data: { defaultPrinterId: printer.id },
