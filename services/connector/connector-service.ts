@@ -186,7 +186,7 @@ export async function processCompositeHeartbeat(organizationId: string, apiKeyId
           health: p.health as any,
           lastSeenAt: new Date(),
           connectorId: connector.id,
-          inkLevel: p.inkLevel,
+          inkLevel: p.inkLevel as any,
           ...(p.ipAddress ? { ipAddress: p.ipAddress } : {}),
         },
       });
