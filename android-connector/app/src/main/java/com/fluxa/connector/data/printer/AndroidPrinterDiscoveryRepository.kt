@@ -11,6 +11,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.fluxa.connector.data.printer.ipp.IppCapabilities
 import com.fluxa.connector.domain.model.PrinterConnectionType
 import com.fluxa.connector.domain.model.PrinterDeviceItem
 import com.fluxa.connector.domain.model.PrinterStatus
@@ -24,12 +25,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 object BluetoothPrinterFilter {
@@ -281,6 +287,47 @@ class AndroidPrinterDiscoveryRepository(
         }
     }
 
+    internal fun probeIppEndpoint(targetHost: String, port: Int, timeoutMs: Int = 1000): Pair<String, Set<String>>? {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .build()
+
+        for (path in IppCapabilities.CANDIDATE_PATHS) {
+            try {
+                val url = okhttp3.HttpUrl.Builder()
+                    .scheme("http")
+                    .host(targetHost)
+                    .port(port)
+                    .encodedPath(path)
+                    .build()
+                val uri = "ipp://$targetHost:$port$path"
+                val body = IppCapabilities.request(uri).toRequestBody("application/ipp".toMediaTypeOrNull())
+                val request = Request.Builder()
+                    .url(url)
+                    .post(body)
+                    .addHeader("Content-Type", "application/ipp")
+                    .addHeader("User-Agent", "FLUXA-Android-IPP/2.0")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val ct = response.header("Content-Type")?.substringBefore(';')?.trim()
+                    if (response.isSuccessful && ct == "application/ipp") {
+                        val bytes = response.body?.bytes() ?: byteArrayOf()
+                        val formats = try {
+                            IppCapabilities.parse(bytes).documentFormats
+                        } catch (e: Exception) {
+                            emptySet()
+                        }
+                        return Pair(path, formats)
+                    }
+                }
+            } catch (ignored: Exception) {}
+        }
+        return null
+    }
+
     private suspend fun scanSubnetPorts(context: Context) = coroutineScope {
         val localIp = getLocalIpAddress(context) ?: return@coroutineScope
         val parts = localIp.split('.')
@@ -288,35 +335,78 @@ class AndroidPrinterDiscoveryRepository(
         val subnetPrefix = "${parts[0]}.${parts[1]}.${parts[2]}"
         val ownHostSuffix = parts[3].toIntOrNull() ?: -1
 
-        val ports = listOf(631, 9100)
         val semaphore = Semaphore(32)
 
-        val sweepJobs = (1..254).filter { it != ownHostSuffix }.flatMap { hostSuffix ->
+        val sweepJobs = (1..254).filter { it != ownHostSuffix }.map { hostSuffix ->
             val targetHost = "$subnetPrefix.$hostSuffix"
-            ports.map { port ->
-                async(Dispatchers.IO) {
-                    val isOpen = semaphore.withPermit {
-                        checkTcpPort(targetHost, port)
-                    }
-                    if (isOpen) {
-                        val id = "net_${targetHost}_$port"
-                        val existing = discoveredMap[id]
-                        // Deduplicate: If already discovered (e.g. by mDNS), prefer mDNS rich name & formats
-                        if (existing == null || existing.name.startsWith("IPP Printer (") || existing.name.startsWith("RAW Printer (")) {
-                            val isIpp = (port == 631)
+            async(Dispatchers.IO) {
+                val is631Open = semaphore.withPermit { checkTcpPort(targetHost, 631) }
+                val is9100Open = semaphore.withPermit { checkTcpPort(targetHost, 9100) }
+
+                if (is631Open) {
+                    val id631 = "net_${targetHost}_631"
+                    val existing = discoveredMap[id631]
+                    if (existing == null || existing.name.startsWith("IPP Printer (") || existing.name.startsWith("RAW Printer (") || existing.name.startsWith("Network Device (")) {
+                        // Validate if port 631 actually responds to IPP on candidate paths
+                        val ippValidation = probeIppEndpoint(targetHost, 631)
+                        if (ippValidation != null) {
+                            val (workingPath, formats) = ippValidation
                             val device = PrinterDeviceItem(
-                                id = id,
-                                name = if (isIpp) "IPP Printer ($targetHost:$port)" else "RAW Printer ($targetHost:$port)",
+                                id = id631,
+                                name = "IPP Printer ($targetHost:631)",
                                 brand = "Network Printer",
-                                model = if (isIpp) "IPP Network Printer" else "JetDirect / RAW 9100",
+                                model = "IPP Network Printer",
                                 connectionType = PrinterConnectionType.NETWORK_IP,
-                                protocol = if (isIpp) PrinterProtocol.IPP else PrinterProtocol.AUTO,
+                                protocol = PrinterProtocol.IPP,
+                                documentFormats = formats,
+                                secure = false,
+                                status = PrinterStatus.ONLINE,
+                                ipAddress = targetHost,
+                                port = 631,
+                                resourcePath = workingPath,
+                                macAddress = targetHost,
+                                isDefault = false,
+                                paperLevelPercent = 100,
+                                healthPercent = 100
+                            )
+                            addOrUpdateDevice(device)
+                        } else if (is9100Open) {
+                            // Port 631 is open but does NOT speak IPP, while port 9100 is open -> register as RAW
+                            val id9100 = "net_${targetHost}_9100"
+                            val device = PrinterDeviceItem(
+                                id = id9100,
+                                name = "RAW Printer ($targetHost:9100)",
+                                brand = "Network Printer",
+                                model = "JetDirect / RAW 9100",
+                                connectionType = PrinterConnectionType.NETWORK_IP,
+                                protocol = PrinterProtocol.AUTO,
                                 documentFormats = emptySet(),
                                 secure = false,
                                 status = PrinterStatus.ONLINE,
                                 ipAddress = targetHost,
-                                port = port,
-                                resourcePath = if (isIpp) "/ipp/print" else "",
+                                port = 9100,
+                                resourcePath = "",
+                                macAddress = targetHost,
+                                isDefault = false,
+                                paperLevelPercent = 100,
+                                healthPercent = 100
+                            )
+                            addOrUpdateDevice(device)
+                        } else {
+                            // Port 631 is open (e.g. web portal) but not an IPP printer; never mark as IPP
+                            val device = PrinterDeviceItem(
+                                id = id631,
+                                name = "Network Device ($targetHost:631)",
+                                brand = "Network Device",
+                                model = "Unverified Device (Port 631)",
+                                connectionType = PrinterConnectionType.NETWORK_IP,
+                                protocol = PrinterProtocol.AUTO,
+                                documentFormats = emptySet(),
+                                secure = false,
+                                status = PrinterStatus.ONLINE,
+                                ipAddress = targetHost,
+                                port = 631,
+                                resourcePath = "",
                                 macAddress = targetHost,
                                 isDefault = false,
                                 paperLevelPercent = 100,
@@ -324,6 +414,30 @@ class AndroidPrinterDiscoveryRepository(
                             )
                             addOrUpdateDevice(device)
                         }
+                    }
+                } else if (is9100Open) {
+                    val id9100 = "net_${targetHost}_9100"
+                    val existing = discoveredMap[id9100]
+                    if (existing == null || existing.name.startsWith("RAW Printer (") || existing.name.startsWith("IPP Printer (")) {
+                        val device = PrinterDeviceItem(
+                            id = id9100,
+                            name = "RAW Printer ($targetHost:9100)",
+                            brand = "Network Printer",
+                            model = "JetDirect / RAW 9100",
+                            connectionType = PrinterConnectionType.NETWORK_IP,
+                            protocol = PrinterProtocol.AUTO,
+                            documentFormats = emptySet(),
+                            secure = false,
+                            status = PrinterStatus.ONLINE,
+                            ipAddress = targetHost,
+                            port = 9100,
+                            resourcePath = "",
+                            macAddress = targetHost,
+                            isDefault = false,
+                            paperLevelPercent = 100,
+                            healthPercent = 100
+                        )
+                        addOrUpdateDevice(device)
                     }
                 }
             }
@@ -538,6 +652,9 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     override suspend fun testConnection(printer: PrinterDeviceItem): Result<PrinterStatus> {
-        return Result.success(PrinterStatus.ONLINE)
+        val ip = printer.ipAddress ?: return Result.success(PrinterStatus.OFFLINE)
+        val port = printer.port ?: if (printer.connectionType == PrinterConnectionType.IPP) 631 else 9100
+        val ok = checkTcpPort(ip, port)
+        return Result.success(if (ok) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
     }
 }

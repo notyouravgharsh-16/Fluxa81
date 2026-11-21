@@ -1,10 +1,13 @@
 package com.fluxa.connector.data.printer.transport
 
+import android.util.Log
+import com.fluxa.connector.data.printer.ipp.IppCapabilities
 import com.fluxa.connector.data.printer.ipp.IppPacketEncoder
 import com.fluxa.connector.domain.model.PrinterConnectionType
 import com.fluxa.connector.domain.model.PrinterDeviceItem
 import com.fluxa.connector.domain.model.PrinterStatus
 import com.fluxa.connector.domain.printer.PrintConfig
+import com.fluxa.connector.domain.printer.PrintPipelineException
 import com.fluxa.connector.domain.printer.PrintResult
 import com.fluxa.connector.domain.printer.PrinterEngine
 import kotlinx.coroutines.Dispatchers
@@ -14,11 +17,48 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class IppPrinterTransport(
     private val defaultPort: Int = 631
 ) : PrinterEngine {
+
+    companion object {
+        private const val TAG = "FLUXA_IPP"
+        val resolvedPathCache = ConcurrentHashMap<String, String>()
+
+        fun clearResolvedPathCache() {
+            resolvedPathCache.clear()
+        }
+
+        private fun logDebug(tag: String, msg: String) {
+            try {
+                Log.d(tag, msg)
+            } catch (t: Throwable) {
+                // Ignore or print in local JVM unit tests where android.util.Log is unmocked
+            }
+        }
+
+        private fun logInfo(tag: String, msg: String) {
+            try {
+                Log.i(tag, msg)
+            } catch (t: Throwable) {
+                // Ignore or print in local JVM unit tests where android.util.Log is unmocked
+            }
+        }
+
+        private fun logWarn(tag: String, msg: String) {
+            try {
+                Log.w(tag, msg)
+            } catch (t: Throwable) {
+                // Ignore or print in local JVM unit tests where android.util.Log is unmocked
+            }
+        }
+    }
 
     override val transportType: PrinterConnectionType = PrinterConnectionType.IPP
 
@@ -32,16 +72,47 @@ class IppPrinterTransport(
         .followSslRedirects(false)
         .build()
 
-    private fun endpoint(printer: PrinterDeviceItem) = okhttp3.HttpUrl.Builder()
-        .scheme(if (printer.secure) "https" else "http").host(requireNotNull(printer.ipAddress))
-        .port(printer.port ?: defaultPort).encodedPath(printer.resourcePath).build()
+    private fun printerKey(printer: PrinterDeviceItem): String {
+        return "${printer.ipAddress}:${printer.port ?: defaultPort}"
+    }
 
-    private fun printerUri(printer: PrinterDeviceItem) = endpoint(printer).toString()
+    fun effectivePath(printer: PrinterDeviceItem): String {
+        val cached = resolvedPathCache[printerKey(printer)]
+        if (!cached.isNullOrBlank()) return cached
+        val rawPath = printer.resourcePath.ifBlank { "/ipp/print" }
+        return if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+    }
+
+    private fun endpointForPath(printer: PrinterDeviceItem, path: String) = okhttp3.HttpUrl.Builder()
+        .scheme(if (printer.secure) "https" else "http").host(requireNotNull(printer.ipAddress))
+        .port(printer.port ?: defaultPort).encodedPath(if (path.startsWith("/")) path else "/$path").build()
+
+    private fun endpoint(printer: PrinterDeviceItem) = endpointForPath(printer, effectivePath(printer))
+
+    private fun printerUriForPath(printer: PrinterDeviceItem, path: String) = endpointForPath(printer, path).toString()
         .replaceFirst("https://", "ipps://").replaceFirst("http://", "ipp://")
 
+    private fun printerUri(printer: PrinterDeviceItem) = printerUriForPath(printer, effectivePath(printer))
+
     override suspend fun canHandle(printer: PrinterDeviceItem): Boolean {
-        return (printer.connectionType == PrinterConnectionType.IPP ||
-            (printer.connectionType == PrinterConnectionType.NETWORK_IP && printer.protocol == com.fluxa.connector.domain.printer.PrinterProtocol.IPP)) && !printer.ipAddress.isNullOrBlank()
+        if (printer.ipAddress.isNullOrBlank()) return false
+        if (printer.connectionType == PrinterConnectionType.IPP) return true
+        if (printer.connectionType == PrinterConnectionType.NETWORK_IP) {
+            if (printer.protocol == com.fluxa.connector.domain.printer.PrinterProtocol.IPP) return true
+            if (printer.protocol == com.fluxa.connector.domain.printer.PrinterProtocol.AUTO && (printer.port == 631 || printer.port == null)) return true
+        }
+        return false
+    }
+
+    private fun isPortOpen(host: String, port: Int, timeoutMs: Int = 1000): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                true
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     override suspend fun discoverCapabilities(printer: PrinterDeviceItem): com.fluxa.connector.domain.printer.PrinterCapabilities = withContext(Dispatchers.IO) {
@@ -50,29 +121,131 @@ class IppPrinterTransport(
                 com.fluxa.connector.domain.printer.PrinterProtocol.IPP)) {
             return@withContext com.fluxa.connector.domain.printer.PrinterDriver.configuredCapabilities(printer)
         }
-        val request = Request.Builder().url(endpoint(printer)).post(
-            com.fluxa.connector.data.printer.ipp.IppCapabilities.request(printerUri(printer))
-                .toRequestBody("application/ipp".toMediaTypeOrNull())).build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw com.fluxa.connector.domain.printer.PrintPipelineException(
-                "IPP_CAPABILITY_HTTP_${response.code}", "CAPABILITIES", "Cannot query the selected IPP endpoint (HTTP ${response.code}). Check its port/path and authentication.")
-            if (response.header("Content-Type")?.substringBefore(';')?.trim() != "application/ipp") {
-                throw com.fluxa.connector.domain.printer.PrintPipelineException("IPP_INVALID_CONTENT_TYPE", "CAPABILITIES", "Endpoint is not returning application/ipp. It may be a printer web-admin page, not a print endpoint.")
+
+        val ip = requireNotNull(printer.ipAddress) { "Printer IP address is required for IPP capability discovery" }
+        val port = printer.port ?: defaultPort
+        val key = printerKey(printer)
+
+        val configured = effectivePath(printer)
+        val candidatePaths = (listOf(configured) + IppCapabilities.CANDIDATE_PATHS).distinct()
+
+        var lastHttpCode: Int? = null
+        var lastErrorMsg: String? = null
+        var sawAuthError = false
+        var authErrorCode: Int? = null
+
+        logDebug(TAG, "Starting IPP discovery for ${printer.name} at $ip:$port (configured: $configured, candidates: ${candidatePaths.size})")
+
+        for (candidatePath in candidatePaths) {
+            val candidateUrl = endpointForPath(printer, candidatePath)
+            val candidateUri = printerUriForPath(printer, candidatePath)
+            logDebug(TAG, "Probing candidate IPP endpoint: $candidateUrl")
+
+            try {
+                val reqBody = IppCapabilities.request(candidateUri).toRequestBody("application/ipp".toMediaTypeOrNull())
+                val request = Request.Builder()
+                    .url(candidateUrl)
+                    .post(reqBody)
+                    .addHeader("Content-Type", "application/ipp")
+                    .addHeader("User-Agent", "FLUXA-Android-IPP/2.0")
+                    .build()
+
+                val callResponse = try {
+                    httpClient.newCall(request).execute()
+                } catch (e: IOException) {
+                    logWarn(TAG, "Connection failure querying candidate endpoint $candidateUrl: ${e.message}")
+                    // If connection fails immediately to host:port, break early
+                    if (!isPortOpen(ip, port, 1000)) {
+                        throw PrintPipelineException(
+                            "IPP_CONNECTION_ERROR",
+                            "CAPABILITIES",
+                            "Cannot connect to IPP printer at $ip:$port: ${e.message}",
+                            e
+                        )
+                    }
+                    continue
+                }
+
+                callResponse.use { response ->
+                    lastHttpCode = response.code
+                    val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()
+                    logDebug(TAG, "Candidate endpoint $candidateUrl returned HTTP ${response.code}, Content-Type: $contentType")
+
+                    if (response.code in listOf(401, 403)) {
+                        sawAuthError = true
+                        authErrorCode = response.code
+                        return@use
+                    }
+
+                    if (response.code == 404) {
+                        logDebug(TAG, "Candidate path $candidatePath returned HTTP 404 on $ip:$port")
+                        return@use
+                    }
+
+                    if (response.isSuccessful) {
+                        if (contentType != "application/ipp") {
+                            logWarn(TAG, "Endpoint $candidateUrl returned HTTP ${response.code} but non-IPP Content-Type: $contentType")
+                            lastErrorMsg = "Endpoint returned HTTP ${response.code} with Content-Type '$contentType' instead of application/ipp."
+                            return@use
+                        }
+
+                        val body = response.body ?: throw IllegalStateException("IPP capability response is empty")
+                        if (body.contentLength() > 1024 * 1024) throw IllegalStateException("IPP capability response exceeds 1 MiB")
+                        val source = body.source()
+                        val bytes = source.readByteArray(minOf(1024L * 1024, body.contentLength().takeIf { it >= 0 } ?: run {
+                            source.request(1024L * 1024 + 1)
+                            if (source.buffer.size > 1024 * 1024) throw IllegalStateException("IPP capability response exceeds 1 MiB")
+                            source.buffer.size
+                        }))
+
+                        val capabilities = IppCapabilities.parse(bytes)
+                        resolvedPathCache[key] = candidatePath
+                        logInfo(TAG, "Successfully validated IPP endpoint $candidateUrl with formats: ${capabilities.documentFormats}")
+                        return@withContext capabilities
+                    } else {
+                        lastErrorMsg = "HTTP ${response.code} ${response.message}"
+                    }
+                }
+            } catch (e: PrintPipelineException) {
+                // If it's a parse exception on formats, bubble up unless formats missing and others left
+                if (e.code == "IPP_FORMATS_MISSING" || e.code == "IPP_CAPABILITIES_MALFORMED") {
+                    throw e
+                }
+                throw e
+            } catch (e: Exception) {
+                logWarn(TAG, "Error probing candidate $candidateUrl: ${e.message}")
             }
-            val body = response.body ?: throw IllegalStateException("IPP capability response is empty")
-            if (body.contentLength() > 1024 * 1024) throw IllegalStateException("IPP capability response exceeds 1 MiB")
-            val source = body.source()
-            val bytes = source.readByteArray(minOf(1024L * 1024, body.contentLength().takeIf { it >= 0 } ?: run {
-                source.request(1024L * 1024 + 1)
-                if (source.buffer.size > 1024 * 1024) throw IllegalStateException("IPP capability response exceeds 1 MiB")
-                source.buffer.size
-            }))
-            com.fluxa.connector.data.printer.ipp.IppCapabilities.parse(bytes)
         }
+
+        // If we reach here, no candidate path succeeded
+        if (sawAuthError) {
+            val code = authErrorCode ?: 401
+            val errCode = if (code == 401) "IPP_AUTHENTICATION_REQUIRED" else "IPP_FORBIDDEN"
+            throw PrintPipelineException(
+                errCode,
+                "CAPABILITIES",
+                "IPP endpoint on $ip:$port requires authentication (HTTP $code). Check printer credentials and authentication settings."
+            )
+        }
+
+        val rawPortOpen = isPortOpen(ip, 9100, 1000)
+        val rawHint = if (rawPortOpen) {
+            " Port 9100 (RAW JetDirect) is open on this device; you can configure this printer as Direct PDF or RAW in Devices."
+        } else ""
+
+        val finalCode = lastHttpCode ?: 404
+        val errMessage = if (finalCode == 404) {
+            "Cannot query the selected IPP endpoint (HTTP 404). Probed candidate paths [${candidatePaths.joinToString()}]. Check its port/path and authentication.$rawHint"
+        } else {
+            "Cannot query the selected IPP endpoint (HTTP $finalCode: ${lastErrorMsg ?: "rejected"}). Check its port/path and authentication.$rawHint"
+        }
+
+        throw PrintPipelineException("IPP_CAPABILITY_HTTP_$finalCode", "CAPABILITIES", errMessage)
     }
 
     override suspend fun checkStatus(printer: PrinterDeviceItem): PrinterStatus = withContext(Dispatchers.IO) {
         val ip = printer.ipAddress ?: return@withContext PrinterStatus.OFFLINE
+        val port = printer.port ?: defaultPort
         try {
             val request = Request.Builder()
                 .url(endpoint(printer))
@@ -80,14 +253,26 @@ class IppPrinterTransport(
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful || response.code in listOf(400, 405)) {
+                if (response.isSuccessful || response.code in listOf(400, 401, 403, 405)) {
                     PrinterStatus.ONLINE
+                } else if (response.code == 404) {
+                    // Avoid incorrectly treating a reachable printer as offline just because one path gave 404
+                    if (isPortOpen(ip, port, 1000)) {
+                        PrinterStatus.ONLINE
+                    } else {
+                        PrinterStatus.OFFLINE
+                    }
                 } else {
-                    PrinterStatus.OFFLINE
+                    if (isPortOpen(ip, port, 1000)) PrinterStatus.ONLINE else PrinterStatus.OFFLINE
                 }
             }
         } catch (e: Exception) {
-            PrinterStatus.OFFLINE
+            // If HTTP request throws (e.g. connection refused), check socket
+            if (isPortOpen(ip, port, 1000)) {
+                PrinterStatus.ONLINE
+            } else {
+                PrinterStatus.OFFLINE
+            }
         }
     }
 
@@ -160,10 +345,21 @@ class IppPrinterTransport(
                 onProgress(1, 1, 0.9f)
 
                 if (!response.isSuccessful) {
+                    val errorCode = when (response.code) {
+                        401 -> "IPP_AUTHENTICATION_REQUIRED"
+                        403 -> "IPP_FORBIDDEN"
+                        404 -> "IPP_HTTP_404"
+                        else -> "IPP_HTTP_${response.code}"
+                    }
+                    val msg = when (response.code) {
+                        401, 403 -> "IPP endpoint returned HTTP ${response.code} (authentication required). Check printer security settings."
+                        404 -> "IPP endpoint returned HTTP 404 (path not found on printer). Endpoint: $ippEndpointUrl"
+                        else -> "IPP endpoint returned HTTP ${response.code}: ${response.message}"
+                    }
                     return@withContext PrintResult.Failure(
                         jobId = jobId,
-                        errorCode = "IPP_HTTP_${response.code}",
-                        message = "IPP endpoint returned HTTP ${response.code}: ${response.message}",
+                        errorCode = errorCode,
+                        message = msg,
                         transport = transportType,
                         isRetryable = response.code in 500..599
                     )

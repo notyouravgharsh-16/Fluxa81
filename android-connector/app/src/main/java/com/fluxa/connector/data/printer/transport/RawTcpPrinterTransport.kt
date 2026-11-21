@@ -25,7 +25,9 @@ class RawTcpPrinterTransport(
 
     override suspend fun canHandle(printer: PrinterDeviceItem): Boolean {
         return printer.connectionType == PrinterConnectionType.NETWORK_IP &&
-            printer.protocol != com.fluxa.connector.domain.printer.PrinterProtocol.IPP && !printer.ipAddress.isNullOrBlank()
+            printer.protocol != com.fluxa.connector.domain.printer.PrinterProtocol.IPP &&
+            (printer.port != 631 || printer.protocol == com.fluxa.connector.domain.printer.PrinterProtocol.RAW_PDF) &&
+            !printer.ipAddress.isNullOrBlank()
     }
 
     override suspend fun checkStatus(printer: PrinterDeviceItem): PrinterStatus = withContext(Dispatchers.IO) {

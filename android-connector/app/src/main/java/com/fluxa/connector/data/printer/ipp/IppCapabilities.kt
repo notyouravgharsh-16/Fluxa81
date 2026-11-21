@@ -9,7 +9,17 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 
 object IppCapabilities {
-    fun request(printerUri: String): ByteArray {
+    val CANDIDATE_PATHS: List<String> = listOf(
+        "/ipp/print",
+        "/ipp",
+        "/ipp/printer",
+        "/ipp/port1",
+        "/printers/lp",
+        "/printers/printer",
+        "/"
+    )
+
+    fun request(printerUri: String, requestedAttributes: List<String> = listOf("document-format-supported")): ByteArray {
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { out ->
             out.writeShort(0x0200); out.writeShort(0x000B); out.writeInt(1); out.writeByte(1)
@@ -21,7 +31,9 @@ object IppCapabilities {
             attribute(0x47, "attributes-charset", "utf-8")
             attribute(0x48, "attributes-natural-language", "en-us")
             attribute(0x45, "printer-uri", printerUri)
-            attribute(0x44, "requested-attributes", "document-format-supported")
+            requestedAttributes.forEach { attr ->
+                attribute(0x44, "requested-attributes", attr)
+            }
             out.writeByte(3)
         }
         return bytes.toByteArray()
