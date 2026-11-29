@@ -34,6 +34,14 @@ class MockConnectorRepository(
     private val _telemetry = MutableStateFlow(SystemTelemetry())
     override val telemetry: Flow<SystemTelemetry> = _telemetry.asStateFlow()
 
+    private val _useSystemPrintService = MutableStateFlow(false)
+    override val useSystemPrintService: Flow<Boolean> = _useSystemPrintService.asStateFlow()
+
+    override suspend fun setUseSystemPrintService(enabled: Boolean): Result<Unit> {
+        _useSystemPrintService.value = enabled
+        return Result.success(Unit)
+    }
+
     override suspend fun pairWorkspace(token: String, backendUrl: String): Result<ConnectorInfo> {
         delay(600)
         if (token.startsWith("FLX-TOK-") || token.startsWith("fluxa_") || token.length >= 8) {

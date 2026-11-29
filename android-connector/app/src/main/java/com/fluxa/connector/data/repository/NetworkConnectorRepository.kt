@@ -34,7 +34,8 @@ class NetworkConnectorRepository(
     private val spoolStorage: SpoolStorage,
     private val printerEngine: PrinterPrintRepository = CompositePrinterEngine(context),
     private val printerDiscovery: PrinterDiscoveryRepository = AndroidPrinterDiscoveryRepository(context),
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+    private val isForegroundPrintUiAvailable: () -> Boolean = { true }
 ) : ConnectorRepository {
     companion object {
         internal fun toPrinterHeartbeatDto(device: PrinterDeviceItem): PrinterHeartbeatDto {
@@ -76,6 +77,8 @@ class NetworkConnectorRepository(
     private var downloader: FileDownloader
     private val jobMutexes = ConcurrentHashMap<String, Mutex>()
     private val printMutexes = ConcurrentHashMap<String, Mutex>()
+    private val pendingForegroundUiJobs = ConcurrentHashMap.newKeySet<String>()
+    private val loggedUnavailableJobs = ConcurrentHashMap.newKeySet<String>()
 
     private val _connectionStatus = MutableStateFlow(
         if (storage.isPaired()) ConnectionStatus.CONNECTED else ConnectionStatus.UNPAIRED
@@ -108,6 +111,9 @@ class NetworkConnectorRepository(
     )
     override val telemetry: Flow<SystemTelemetry> = _telemetry.asStateFlow()
 
+    private val _useSystemPrintService = MutableStateFlow(storage.useSystemPrintService)
+    override val useSystemPrintService: Flow<Boolean> = _useSystemPrintService.asStateFlow()
+
     init {
         api = ApiClientFactory.create(
             baseUrl = storage.backendUrl,
@@ -123,26 +129,26 @@ class NetworkConnectorRepository(
         scope.launch {
             printerDiscovery.discoveredPrinters.collect { list ->
                 _printers.value = list
-                if (list.isNotEmpty()) {
-                    val hasOnline = list.any { it.status == PrinterStatus.ONLINE }
-                    if (hasOnline) {
-                        val waitingJobs = _jobs.value.filter {
-                            (it.state == JobState.WAITING_FOR_PRINTER || it.state == JobState.READY) &&
-                            it.isFileAvailable
-                        }
-                        for (job in waitingJobs) {
-                            val path = job.localSpoolPath
-                            if (!path.isNullOrBlank()) {
-                                val file = File(path)
-                                if (file.exists() && file.length() > 0) {
-                                    scope.launch {
-                                        addLog(
-                                            LogLevel.INFO,
-                                            "Print",
-                                            "Printer online detected. Auto-dispatching job '${job.title}' (${job.id}) from verified local spool."
-                                        )
-                                        executePhysicalPrint(job.id, file)
-                                    }
+                val hasOnline = list.any { it.status == PrinterStatus.ONLINE } || _useSystemPrintService.value
+                if (hasOnline) {
+                    val waitingJobs = _jobs.value.filter {
+                        (it.state == JobState.WAITING_FOR_PRINTER || it.state == JobState.READY) &&
+                        it.isFileAvailable &&
+                        (it.id !in pendingForegroundUiJobs || isForegroundPrintUiAvailable())
+                    }
+                    for (job in waitingJobs) {
+                        val path = job.localSpoolPath
+                        if (!path.isNullOrBlank()) {
+                            val file = File(path)
+                            if (file.exists() && file.length() > 0) {
+                                pendingForegroundUiJobs.remove(job.id)
+                                scope.launch {
+                                    addLog(
+                                        LogLevel.INFO,
+                                        "Print",
+                                        "Printer online detected. Auto-dispatching job '${job.title}' (${job.id}) from verified local spool."
+                                    )
+                                    executePhysicalPrint(job.id, file)
                                 }
                             }
                         }
@@ -232,6 +238,65 @@ class NetworkConnectorRepository(
     override suspend fun configurePrinter(printerId: String, protocol: PrinterProtocol, rasterWidthDots: Int): Result<Unit> =
         printerDiscovery.configurePrinter(printerId, protocol, rasterWidthDots)
 
+    override suspend fun setUseSystemPrintService(enabled: Boolean): Result<Unit> {
+        storage.useSystemPrintService = enabled
+        _useSystemPrintService.value = enabled
+        loggedUnavailableJobs.clear()
+        addLog(
+            LogLevel.INFO,
+            "Driver",
+            if (enabled) "Android Print Service fallback enabled (jobs route via installed Play Store driver plugins)."
+            else "Android Print Service fallback disabled (using direct hardware transports)."
+        )
+        if (enabled) {
+            val promotedIds = mutableListOf<String>()
+            _jobs.update { current ->
+                current.map { job ->
+                    if (job.state == JobState.WAITING_FOR_PRINTER && job.isFileAvailable) {
+                        promotedIds.add(job.id)
+                        job.copy(state = JobState.READY)
+                    } else {
+                        job
+                    }
+                }
+            }
+            promotedIds.forEach { pendingForegroundUiJobs.add(it) }
+            flushForegroundPrintJobs()
+        }
+        return Result.success(Unit)
+    }
+
+    override suspend fun flushForegroundPrintJobs() {
+        if (!isForegroundPrintUiAvailable()) return
+        val readyToDispatch = _jobs.value.filter {
+            it.state == JobState.READY && it.isFileAvailable && it.id in pendingForegroundUiJobs
+        }
+        for (job in readyToDispatch) {
+            pendingForegroundUiJobs.remove(job.id)
+            scope.launch {
+                printJob(job.id)
+            }
+        }
+    }
+
+    private fun resolveTargetPrinter(preferredName: String?): PrinterDeviceItem? {
+        selectPrinter(preferredName, _printers.value)?.let { return it }
+        if (_useSystemPrintService.value) {
+            return PrinterDeviceItem(
+                id = "android_print_service_fallback",
+                name = "Android Print Service (System Driver)",
+                brand = "Android",
+                model = "Play Store Print Plugin",
+                connectionType = PrinterConnectionType.USB_OTG,
+                status = PrinterStatus.ONLINE,
+                macAddress = "android-print-manager",
+                protocol = PrinterProtocol.PRINT_SERVICE,
+                isDefault = true
+            )
+        }
+        return null
+    }
+
     override suspend fun syncCloudNow(): Result<Unit> = withContext(Dispatchers.IO) {
         if (!storage.isPaired()) return@withContext Result.failure(Exception("Terminal is unpaired."))
 
@@ -259,7 +324,12 @@ class NetworkConnectorRepository(
                     // Deduplicate and merge pending jobs from cloud
                     val incomingJobs = body.jobs.map { mapCloudJob(it) }
                     reconcileIncomingJobs(incomingJobs)
-                    _jobs.value.filter { it.state == JobState.READY && it.isFileAvailable }.forEach { ready ->
+                    _jobs.value.filter {
+                        it.state == JobState.READY &&
+                        it.isFileAvailable &&
+                        (it.id !in pendingForegroundUiJobs || isForegroundPrintUiAvailable())
+                    }.forEach { ready ->
+                        pendingForegroundUiJobs.remove(ready.id)
                         scope.launch { printJob(ready.id) }
                     }
 
@@ -311,26 +381,29 @@ class NetworkConnectorRepository(
                 } else {
                     // Preserve active download/verifying/printing/waiting state and local spool path
                     if (incoming.state in listOf(JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED)) {
+                        pendingForegroundUiJobs.remove(existing.id)
                         newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath))
-                    } else if (existing.state in listOf(JobState.CLAIMING, JobState.DOWNLOADING, JobState.VERIFYING, JobState.PROCESSING, JobState.PRINTING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED)) {
+                    } else if (existing.state in listOf(JobState.CLAIMING, JobState.DOWNLOADING, JobState.VERIFYING, JobState.PROCESSING, JobState.PRINTING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED) || existing.id in pendingForegroundUiJobs) {
                         newItems.add(existing)
                     } else if (incoming.state in listOf(JobState.PROCESSING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED)) {
                         newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath))
                     } else if (existing.isFileAvailable) {
+                        val hasPrinter = _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE }
                         val merged = incoming.copy(
                             localSpoolPath = existing.localSpoolPath,
                             downloadProgress = 1f,
                             calculatedSha256 = existing.calculatedSha256 ?: incoming.checksumSha256,
-                            state = if (existing.state == JobState.COMPLETED) JobState.COMPLETED 
-                                    else if (_printers.value.any { it.status == PrinterStatus.ONLINE }) JobState.READY 
+                            state = if (existing.state == JobState.COMPLETED) JobState.COMPLETED
+                                    else if (hasPrinter) JobState.READY
                                     else JobState.WAITING_FOR_PRINTER
                         )
                         newItems.add(merged)
                     } else {
+                        val hasPrinter = _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE }
                         val merged = incoming.copy(
                             localSpoolPath = existing.localSpoolPath ?: incoming.localSpoolPath,
                             state = if (!existing.localSpoolPath.isNullOrBlank() && File(existing.localSpoolPath).exists()) {
-                                if (_printers.value.any { it.status == PrinterStatus.ONLINE }) JobState.READY else JobState.WAITING_FOR_PRINTER
+                                if (hasPrinter) JobState.READY else JobState.WAITING_FOR_PRINTER
                             } else incoming.state
                         )
                         newItems.add(merged)
@@ -379,7 +452,7 @@ class NetworkConnectorRepository(
                         "Spool cache hit: Verified file already exists locally for job $jobId (${existingSpoolFile.length()} bytes, SHA-256: $localHash). Bypassing network download."
                     )
 
-                    val onlinePrinter = selectPrinter(job.printerName, _printers.value)
+                    val onlinePrinter = resolveTargetPrinter(job.printerName)
 
                     val targetState = if (onlinePrinter != null) JobState.READY else JobState.WAITING_FOR_PRINTER
 
@@ -484,7 +557,7 @@ class NetworkConnectorRepository(
                     addLog(LogLevel.INFO, "Spool", "Staged local spool file: ${finalizedFile.name} (final size: ${finalizedFile.length()} bytes). Preview is now available.")
 
                     // 3. Stage 1 Complete: Staged in Local Spool, FILE AVAILABLE & PREVIEW AVAILABLE
-                    val onlinePrinter = selectPrinter(job.printerName, _printers.value)
+                    val onlinePrinter = resolveTargetPrinter(job.printerName)
 
                     val targetState = if (onlinePrinter != null) JobState.READY else JobState.WAITING_FOR_PRINTER
 
@@ -534,6 +607,8 @@ class NetworkConnectorRepository(
     }
 
     override suspend fun printJob(jobId: String): Result<PrintJobItem> = withContext(Dispatchers.IO) {
+        pendingForegroundUiJobs.remove(jobId)
+        loggedUnavailableJobs.remove(jobId)
         val job = _jobs.value.find { it.id == jobId }
             ?: return@withContext Result.failure(Exception("Job $jobId not found in local queue"))
 
@@ -567,17 +642,29 @@ class NetworkConnectorRepository(
 
     private suspend fun doPhysicalPrint(jobId: String, spoolFile: File): Result<PrintJobItem> {
         val job = _jobs.value.find { it.id == jobId } ?: return Result.failure(Exception("Job not found"))
-        val targetPrinter = selectPrinter(job.printerName, _printers.value) ?: run {
+        val targetPrinter = resolveTargetPrinter(job.printerName) ?: run {
             updateJobState(jobId) { it.copy(state = JobState.WAITING_FOR_PRINTER) }
-            return Result.failure(Exception("SELECTED_PRINTER_UNAVAILABLE: Select/configure an online printer in Devices. Jobs assigned to another printer are not rerouted."))
+            if (loggedUnavailableJobs.add(jobId)) {
+                addLog(
+                    LogLevel.WARN,
+                    "Print",
+                    "Job $jobId waiting: select an online default printer in Devices or enable Android Print Service fallback in Settings."
+                )
+            }
+            return Result.failure(Exception("SELECTED_PRINTER_UNAVAILABLE: Select/configure an online printer in Devices or enable Android Print Service fallback."))
         }
+        loggedUnavailableJobs.remove(jobId)
         // Cached files are not a lease. Revalidate ownership before any physical side effect.
         val claim = executeClaimWithRetry(jobId)
-        if (claim.isFailure) return Result.failure(claim.exceptionOrNull()!!)
+        if (claim.isFailure) {
+            val claimErr = claim.exceptionOrNull()!!
+            addLog(LogLevel.WARN, "Job", "Dispatch claim check failed for job $jobId: ${claimErr.message}")
+            return Result.failure(claimErr)
+        }
 
 
         updateJobState(jobId) { it.copy(state = JobState.PRINTING, printerName = targetPrinter.name) }
-        addLog(LogLevel.SPOOLER, "PrintStarted", "Job $jobId dispatched to printer '${targetPrinter.name}' via ${targetPrinter.connectionType}")
+        addLog(LogLevel.SPOOLER, "PrintStarted", "Job $jobId dispatched to printer '${targetPrinter.name}' via ${targetPrinter.connectionType} (${targetPrinter.protocol})")
 
         try {
             val response = api.updateJobStatus(
@@ -600,17 +687,30 @@ class NetworkConnectorRepository(
             duplex = job.duplex
         )
 
-        val printResult = printerEngine.dispatchPrintJob(
-            jobId = jobId,
-            spoolFile = spoolFile,
-            printer = targetPrinter,
-            config = config
-        ) { page, total, progress ->
-            addLog(LogLevel.SPOOLER, "PrintProgress", "Job $jobId printing page $page/$total (${(progress * 100).toInt()}%)")
+        val printResult = try {
+            printerEngine.dispatchPrintJob(
+                jobId = jobId,
+                spoolFile = spoolFile,
+                printer = targetPrinter,
+                config = config
+            ) { page, total, progress ->
+                addLog(LogLevel.SPOOLER, "PrintProgress", "Job $jobId printing page $page/$total (${(progress * 100).toInt()}%)")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (unexpected: Throwable) {
+            PrintResult.Failure(
+                jobId = jobId,
+                errorCode = "DISPATCH_UNEXPECTED_ERROR",
+                message = "${unexpected.javaClass.simpleName}: ${unexpected.message ?: "unexpected dispatch error"}",
+                transport = targetPrinter.connectionType,
+                cause = unexpected
+            )
         }
 
         return when (printResult) {
             is PrintResult.Success -> {
+                pendingForegroundUiJobs.remove(jobId)
                 val completedJob = updateJobState(jobId) { it.copy(state = JobState.PROCESSING) }
                 addLog(LogLevel.SPOOLER, "PrintSubmitted", "Job $jobId submitted to ${targetPrinter.name}: ${printResult.details}. Physical completion is unconfirmed.")
 
@@ -629,9 +729,18 @@ class NetworkConnectorRepository(
             }
 
             is PrintResult.Failure -> {
-                failJob(jobId, printResult.errorCode, printResult.message)
-                addLog(LogLevel.ERROR, "PrintFailed", "Print failed on ${targetPrinter.name}: ${printResult.message}")
-                Result.failure(Exception(printResult.message))
+                if (printResult.errorCode == "PRINT_UI_FOREGROUND_REQUIRED") {
+                    if (pendingForegroundUiJobs.add(jobId)) {
+                        addLog(LogLevel.WARN, "Print", "Job $jobId ready: open FLUXA Connector to display Android Print dialog.")
+                    }
+                    updateJobState(jobId) { it.copy(state = JobState.READY) }
+                    Result.failure(Exception(printResult.message))
+                } else {
+                    pendingForegroundUiJobs.remove(jobId)
+                    failJob(jobId, printResult.errorCode, printResult.message)
+                    addLog(LogLevel.ERROR, "PrintFailed", "Print failed on ${targetPrinter.name}: ${printResult.message}")
+                    Result.failure(Exception(printResult.message))
+                }
             }
         }
     }
@@ -747,8 +856,8 @@ class NetworkConnectorRepository(
     }
 
     override suspend fun triggerTestPrint(device: PrinterDeviceItem?): Result<PrintJobItem> = withContext(Dispatchers.IO) {
-        val target = device ?: selectPrinter(null, _printers.value)
-            ?: return@withContext Result.failure(Exception("Select an online printer in Devices"))
+        val target = device ?: resolveTargetPrinter(null)
+            ?: return@withContext Result.failure(Exception("Select an online printer in Devices or enable Android Print Service fallback"))
         val id = "FLX-TEST-${UUID.randomUUID()}"
         val testJob = PrintJobItem(id, "FLUXA_Terminal_Test_Page.pdf", state = JobState.PRINTING,
             printerName = target.name, createdAtFormatted = "Just now")
@@ -850,7 +959,7 @@ class NetworkConnectorRepository(
 
         val incomingStatus = dto.status.uppercase()
         val stateEnum = recoverJobState(incomingStatus, hasVerifiedSpool,
-            _printers.value.any { it.status == PrinterStatus.ONLINE })
+            _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE })
 
         return PrintJobItem(
             id = dto.id,

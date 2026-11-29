@@ -43,7 +43,9 @@ fun PrinterConfigurationButton(printer: PrinterDeviceItem, onSave: (PrinterProto
                         }
                     }
                 }
-                if (protocol == PrinterProtocol.PRINT_SERVICE) Text("Automatic printing is unavailable via Android's standard print service. FLUXA will not open the system dialog. A separate unattended manufacturer SDK is required.")
+                if (protocol == PrinterProtocol.PRINT_SERVICE) {
+                    Text("Routes jobs through Android's System Print Dialog using installed Play Store printer plugins (e.g., HP Print Service Plugin, Epson Print Enabler, ESC POS USB Print Service).")
+                }
             }
         },
         confirmButton = { TextButton(onClick = { onSave(protocol, width); open = false }) { Text("Save & select") } },

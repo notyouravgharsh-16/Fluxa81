@@ -1,9 +1,11 @@
 package com.fluxa.connector
 
+import android.app.Activity
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.os.Bundle
 import com.fluxa.connector.data.printer.AndroidPrinterDiscoveryRepository
 import com.fluxa.connector.data.printer.CompositePrinterEngine
 import com.fluxa.connector.data.repository.NetworkConnectorRepository
@@ -13,6 +15,7 @@ import com.fluxa.connector.domain.printer.PrinterDiscoveryRepository
 import com.fluxa.connector.domain.printer.PrinterPrintRepository
 import com.fluxa.connector.domain.repository.ConnectorRepository
 import com.fluxa.connector.domain.spool.SpoolStorage
+import java.lang.ref.WeakReference
 
 class FluxaApp : Application() {
 
@@ -31,21 +34,58 @@ class FluxaApp : Application() {
     lateinit var repository: ConnectorRepository
         private set
 
+    @Volatile
+    private var resumedActivityRef: WeakReference<Activity>? = null
+
+    val currentResumedActivity: Activity?
+        get() = resumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        registerActivityTracker()
         secureStorage = SecureStorage(this)
         spoolStorage = LocalSpoolStorage(cacheDir)
-        printerEngine = CompositePrinterEngine(this)
+        printerEngine = CompositePrinterEngine(
+            context = this,
+            activityProvider = { currentResumedActivity },
+            forceSystemPrintService = { secureStorage.useSystemPrintService }
+        )
         printerDiscovery = AndroidPrinterDiscoveryRepository(this)
         repository = NetworkConnectorRepository(
             context = this,
             storage = secureStorage,
             spoolStorage = spoolStorage,
             printerEngine = printerEngine,
-            printerDiscovery = printerDiscovery
+            printerDiscovery = printerDiscovery,
+            isForegroundPrintUiAvailable = { currentResumedActivity != null }
         )
         createNotificationChannel()
+    }
+
+    private fun registerActivityTracker() {
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                resumedActivityRef = WeakReference(activity)
+            }
+
+            override fun onActivityPaused(activity: Activity) {
+                if (resumedActivityRef?.get() === activity) {
+                    resumedActivityRef = null
+                }
+            }
+
+            override fun onActivityDestroyed(activity: Activity) {
+                if (resumedActivityRef?.get() === activity) {
+                    resumedActivityRef = null
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) {}
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+        })
     }
 
     private fun createNotificationChannel() {

@@ -1,10 +1,14 @@
 package com.fluxa.connector.ui
 
+import android.app.Activity
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.fluxa.connector.FluxaApp
+import com.fluxa.connector.data.printer.CompositePrinterEngine
 import com.fluxa.connector.domain.model.*
+import com.fluxa.connector.domain.printer.PrintConfig
+import com.fluxa.connector.domain.printer.PrintResult
+import com.fluxa.connector.domain.printer.PrinterProtocol
 import com.fluxa.connector.domain.repository.ConnectorRepository
 import com.fluxa.connector.ui.components.NavigationTab
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class ConnectorUiState(
     val connectionStatus: ConnectionStatus = ConnectionStatus.UNPAIRED,
@@ -21,6 +26,7 @@ data class ConnectorUiState(
     val printers: List<PrinterDeviceItem> = emptyList(),
     val logs: List<LogEntryItem> = emptyList(),
     val telemetry: SystemTelemetry = SystemTelemetry(),
+    val useSystemPrintService: Boolean = false,
     val isPairingLoading: Boolean = false,
     val pairingErrorMessage: String? = null,
     val snackbarMessage: String? = null
@@ -36,6 +42,9 @@ class ConnectorViewModel(
     private val _uiState = MutableStateFlow(ConnectorUiState())
     val uiState: StateFlow<ConnectorUiState> = _uiState.asStateFlow()
 
+    private var hasCollectedInitialJobs = false
+    private val lastObservedJobStates = mutableMapOf<String, JobState>()
+
     init {
         // Collect reactive streams from domain repository
         viewModelScope.launch {
@@ -50,7 +59,25 @@ class ConnectorViewModel(
         }
         viewModelScope.launch {
             repository.jobs.collect { jobsList ->
-                _uiState.update { it.copy(jobs = jobsList) }
+                val newlyFailed = if (hasCollectedInitialJobs) {
+                    jobsList.firstOrNull { job ->
+                        job.state == JobState.FAILED && lastObservedJobStates[job.id] != JobState.FAILED
+                    }
+                } else {
+                    null
+                }
+                hasCollectedInitialJobs = true
+                lastObservedJobStates.clear()
+                jobsList.forEach { lastObservedJobStates[it.id] = it.state }
+
+                _uiState.update { current ->
+                    current.copy(
+                        jobs = jobsList,
+                        snackbarMessage = newlyFailed?.let {
+                            "Print failed (${it.title}): ${it.errorMessage ?: it.errorCode ?: "Unknown error"}"
+                        } ?: current.snackbarMessage
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -68,10 +95,84 @@ class ConnectorViewModel(
                 _uiState.update { it.copy(telemetry = tele) }
             }
         }
+        viewModelScope.launch {
+            repository.useSystemPrintService.collect { enabled ->
+                _uiState.update { it.copy(useSystemPrintService = enabled) }
+            }
+        }
     }
 
     fun selectTab(tab: NavigationTab) {
         _uiState.update { it.copy(currentTab = tab) }
+    }
+
+    fun setUseSystemPrintService(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setUseSystemPrintService(enabled).fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            useSystemPrintService = enabled,
+                            snackbarMessage = if (enabled) {
+                                "Android Print Service fallback enabled. Ensure your printer plugin is active in Android Printing settings."
+                            } else {
+                                "Switched back to direct USB/Network/Bluetooth transport."
+                            }
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update { it.copy(snackbarMessage = "Could not update driver mode: ${error.message}") }
+                }
+            )
+        }
+    }
+
+    fun onForegroundResumed() {
+        viewModelScope.launch {
+            repository.flushForegroundPrintJobs()
+        }
+    }
+
+    fun printJobViaSystemFramework(jobId: String, activity: Activity) {
+        viewModelScope.launch {
+            val job = _uiState.value.jobs.find { it.id == jobId }
+            val path = job?.localSpoolPath
+            if (job == null || path.isNullOrBlank()) {
+                _uiState.update { it.copy(snackbarMessage = "Spool file unavailable for job $jobId") }
+                return@launch
+            }
+            val systemPrinter = PrinterDeviceItem(
+                id = "android_print_service_manual",
+                name = "Android Print Service",
+                brand = "Android",
+                model = "Play Store Print Plugin",
+                connectionType = PrinterConnectionType.USB_OTG,
+                status = PrinterStatus.ONLINE,
+                macAddress = "android-print-manager",
+                protocol = PrinterProtocol.PRINT_SERVICE
+            )
+            val engine = CompositePrinterEngine(
+                context = activity,
+                activityProvider = { activity },
+                forceSystemPrintService = { true }
+            )
+            when (
+                val result = engine.dispatchPrintJob(
+                    jobId = job.id,
+                    spoolFile = File(path),
+                    printer = systemPrinter,
+                    config = PrintConfig(copies = job.copies, color = job.color, duplex = job.duplex)
+                )
+            ) {
+                is PrintResult.Success -> _uiState.update {
+                    it.copy(snackbarMessage = "Submitted ${job.title} to Android Print Service")
+                }
+                is PrintResult.Failure -> _uiState.update {
+                    it.copy(snackbarMessage = "System print failed: ${result.message}")
+                }
+            }
+        }
     }
 
     fun pairWorkspace(token: String, backendUrl: String) {
@@ -143,7 +244,7 @@ class ConnectorViewModel(
         }
     }
 
-    fun configurePrinter(id: String, protocol: com.fluxa.connector.domain.printer.PrinterProtocol, width: Int) {
+    fun configurePrinter(id: String, protocol: PrinterProtocol, width: Int) {
         viewModelScope.launch {
             repository.configurePrinter(id, protocol, width).fold(
                 onSuccess = { _uiState.update { it.copy(snackbarMessage = "Printer profile saved and selected") } },
@@ -177,8 +278,8 @@ class ConnectorViewModel(
 
     fun clearSpoolCache() {
         viewModelScope.launch {
-            repository.clearSpoolCache()
-            _uiState.update { it.copy(snackbarMessage = "Local spool cache purged (0 bytes freed)") }
+            val freedBytes = repository.clearSpoolCache().getOrDefault(0L)
+            _uiState.update { it.copy(snackbarMessage = "Local spool cache purged ($freedBytes bytes freed)") }
         }
     }
 

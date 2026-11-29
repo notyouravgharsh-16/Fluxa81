@@ -25,6 +25,8 @@ fun SettingsScreen(
     connectorInfo: ConnectorInfo,
     onClearSpoolCache: () -> Unit,
     onUnpairWorkspace: () -> Unit,
+    useSystemPrintService: Boolean = false,
+    onToggleSystemPrintService: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var backgroundServiceEnabled by remember { mutableStateOf(true) }
@@ -126,6 +128,74 @@ fun SettingsScreen(
                             checkedThumbColor = TextPrimary,
                             checkedTrackColor = FluxaCyan,
                             uncheckedTrackColor = Color(0xFF1E293B)
+                        )
+                    )
+                }
+            }
+        }
+
+        // Driver Fallback: Android Print Framework (Play Store Plugins)
+        FluxaGlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CardShape,
+            backgroundColor = Color(0xB30E1424)
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "PRINTER DRIVER MODE",
+                    style = FluxaTypography.labelSmall.copy(
+                        color = TextCyan,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp
+                    )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Android Print Service Fallback",
+                            style = FluxaTypography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary,
+                                fontSize = 14.sp
+                            )
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Route print jobs through Android's System Print Dialog using Play Store driver plugins (HP Print Service, Epson Print Enabler, ESC POS USB Print Service, Mopria) instead of raw USB endpoints.",
+                            style = FluxaTypography.bodySmall.copy(
+                                color = TextMuted,
+                                fontSize = 12.sp
+                            )
+                        )
+                    }
+
+                    Switch(
+                        checked = useSystemPrintService,
+                        onCheckedChange = onToggleSystemPrintService,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = TextPrimary,
+                            checkedTrackColor = FluxaCyan,
+                            uncheckedTrackColor = Color(0xFF1E293B)
+                        )
+                    )
+                }
+
+                if (useSystemPrintService) {
+                    Text(
+                        text = "Tip: Enable your installed plugin under Android Settings → Connected devices → Printing. Keep FLUXA open to confirm incoming system print dialogs.",
+                        style = FluxaTypography.bodySmall.copy(
+                            color = TextCyan,
+                            fontSize = 11.sp
                         )
                     )
                 }

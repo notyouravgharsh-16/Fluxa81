@@ -136,4 +136,21 @@ class ConnectorViewModelTest {
         assertNotNull(state.snackbarMessage)
         assertTrue(state.snackbarMessage!!.contains("Print failed"))
     }
+
+    @Test
+    fun `setUseSystemPrintService toggles uiState and updates snackbar`() = runTest {
+        testScheduler.advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.useSystemPrintService)
+
+        viewModel.setUseSystemPrintService(true)
+        testScheduler.advanceUntilIdle()
+
+        val enabledState = viewModel.uiState.value
+        assertTrue(enabledState.useSystemPrintService)
+        assertTrue(enabledState.snackbarMessage?.contains("Android Print Service fallback enabled") == true)
+
+        viewModel.setUseSystemPrintService(false)
+        testScheduler.advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.useSystemPrintService)
+    }
 }

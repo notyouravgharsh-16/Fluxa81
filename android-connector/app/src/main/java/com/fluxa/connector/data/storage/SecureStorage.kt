@@ -49,6 +49,10 @@ class SecureStorage(context: Context) {
         get() = prefs.getLong(KEY_LAST_SYNC, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC, value).apply()
 
+    var useSystemPrintService: Boolean
+        get() = prefs.getBoolean(KEY_USE_SYSTEM_PRINT_SERVICE, false)
+        set(value) = prefs.edit().putBoolean(KEY_USE_SYSTEM_PRINT_SERVICE, value).apply()
+
     val connectorId: String
         get() {
             var id = prefs.getString(KEY_CONNECTOR_ID, null)
@@ -97,5 +101,6 @@ class SecureStorage(context: Context) {
         private const val KEY_BACKEND_URL = "key_backend_url"
         private const val KEY_CONNECTOR_ID = "key_connector_id"
         private const val KEY_LAST_SYNC = "key_last_sync"
+        private const val KEY_USE_SYSTEM_PRINT_SERVICE = "key_use_system_print_service"
     }
 }

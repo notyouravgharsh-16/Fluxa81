@@ -29,10 +29,15 @@ object PrinterDriver {
 
     fun plan(printer: PrinterDeviceItem, capabilities: PrinterCapabilities, source: DocumentFormat, config: PrintConfig): DriverPlan {
         if (config.copies !in 1..99) throw PrintPipelineException("INVALID_COPIES", "DRIVER", "Copies must be between 1 and 99.")
-        if (capabilities.protocol == PrinterProtocol.PRINT_SERVICE) throw PrintPipelineException(
-            "AUTOMATIC_PRINT_UNAVAILABLE", "DRIVER", "Android Print Framework requires user confirmation. No documented unattended manufacturer SDK is installed; the system dialog will not be opened.")
+        if (capabilities.protocol == PrinterProtocol.PRINT_SERVICE) {
+            return DriverPlan(
+                protocol = PrinterProtocol.PRINT_SERVICE,
+                outputMimeType = "application/pdf",
+                convert = source != DocumentFormat.PDF
+            )
+        }
         if (capabilities.protocol == PrinterProtocol.AUTO) throw PrintPipelineException(
-            "PRINTER_DRIVER_REQUIRED", "CAPABILITIES", "No supported printer language was advertised. Configure a confirmed Direct PDF or ESC/POS profile in Devices. USB/Bluetooth connectivity alone does not identify a driver.")
+            "PRINTER_DRIVER_REQUIRED", "CAPABILITIES", "No supported printer language was advertised. Configure a confirmed Direct PDF, ESC/POS, or Android Print Service profile in Devices.")
         if (capabilities.protocol == PrinterProtocol.IPP && printer.connectionType !in listOf(PrinterConnectionType.IPP, PrinterConnectionType.NETWORK_IP)) {
             throw PrintPipelineException("PROTOCOL_TRANSPORT_UNSUPPORTED", "DRIVER", "This IPP driver requires a LAN/Wi-Fi endpoint; IPP-over-USB is not implemented.")
         }
@@ -40,7 +45,7 @@ object PrinterDriver {
             throw PrintPipelineException("PROTOCOL_TRANSPORT_UNSUPPORTED", "DRIVER", "The selected endpoint is IPP, not a raw byte stream. Select the IPP driver or configure a separate raw endpoint.")
         }
         if (capabilities.protocol != PrinterProtocol.IPP && config.duplex) throw PrintPipelineException(
-            "PRINT_OPTION_UNSUPPORTED", "DRIVER", "This raw driver cannot control duplex. Disable duplex or use a compatible IPP driver.")
+            "PRINT_OPTION_UNSUPPORTED", "DRIVER", "This raw driver cannot control duplex. Disable duplex or use a compatible IPP or Android Print Service driver.")
         if (capabilities.protocol == PrinterProtocol.ESC_POS) {
             if (config.color) throw PrintPipelineException("PRINT_OPTION_UNSUPPORTED", "DRIVER", "ESC/POS raster output is monochrome; disable color for this thermal printer.")
             if (printer.rasterWidthDots !in setOf(384, 576)) throw PrintPipelineException("INVALID_RASTER_WIDTH", "DRIVER", "Select a 384-dot or 576-dot thermal profile.")

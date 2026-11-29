@@ -49,6 +49,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onForegroundResumed()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -131,7 +136,8 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         NavigationTab.JOBS -> {
-                                            val isPrinterOnline = uiState.printers.any { it.status == PrinterStatus.ONLINE }
+                                            val isPrinterOnline = uiState.useSystemPrintService ||
+                                                uiState.printers.any { it.status == PrinterStatus.ONLINE }
                                             JobsScreen(
                                                 jobs = uiState.jobs,
                                                 isPrinterOnline = isPrinterOnline,
@@ -160,7 +166,9 @@ class MainActivity : ComponentActivity() {
                                             SettingsScreen(
                                                 connectorInfo = uiState.connectorInfo,
                                                 onClearSpoolCache = { viewModel.clearSpoolCache() },
-                                                onUnpairWorkspace = { viewModel.unpairWorkspace() }
+                                                onUnpairWorkspace = { viewModel.unpairWorkspace() },
+                                                useSystemPrintService = uiState.useSystemPrintService,
+                                                onToggleSystemPrintService = { viewModel.setUseSystemPrintService(it) }
                                             )
                                         }
                                     }

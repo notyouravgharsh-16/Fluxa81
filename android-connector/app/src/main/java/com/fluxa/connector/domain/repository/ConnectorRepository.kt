@@ -2,6 +2,7 @@ package com.fluxa.connector.domain.repository
 
 import com.fluxa.connector.domain.model.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * Domain repository contract for FLUXA Connector.
@@ -13,6 +14,7 @@ interface ConnectorRepository {
     val printers: Flow<List<PrinterDeviceItem>>
     val activityLogs: Flow<List<LogEntryItem>>
     val telemetry: Flow<SystemTelemetry>
+    val useSystemPrintService: Flow<Boolean> get() = flowOf(false)
 
     suspend fun pairWorkspace(token: String, backendUrl: String): Result<ConnectorInfo>
     suspend fun unpairWorkspace(): Result<Unit>
@@ -21,6 +23,8 @@ interface ConnectorRepository {
     suspend fun discoverPrinters(): Result<Unit> = Result.failure(UnsupportedOperationException("Discovery unavailable"))
     suspend fun configurePrinter(printerId: String, protocol: com.fluxa.connector.domain.printer.PrinterProtocol, rasterWidthDots: Int): Result<Unit> =
         Result.failure(UnsupportedOperationException("Printer configuration unavailable"))
+    suspend fun setUseSystemPrintService(enabled: Boolean): Result<Unit> = Result.success(Unit)
+    suspend fun flushForegroundPrintJobs() {}
     suspend fun claimAndDownloadJob(jobId: String): Result<PrintJobItem>
     suspend fun triggerTestPrint(device: PrinterDeviceItem? = null): Result<PrintJobItem>
     suspend fun runSelfDiagnosis(): Result<LogEntryItem>
