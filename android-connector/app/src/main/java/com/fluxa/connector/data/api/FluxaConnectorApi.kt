@@ -23,7 +23,9 @@ interface FluxaConnectorApi {
     ): Response<HeartbeatResponse>
 
     @GET("api/v1/connector/jobs")
-    suspend fun getPendingJobs(): Response<JobsListResponse>
+    suspend fun getPendingJobs(
+        @Query("connectorId") connectorId: String? = null
+    ): Response<JobsListResponse>
 
     @POST("api/v1/connector/jobs/{jobId}/claim")
     suspend fun claimJob(

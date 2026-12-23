@@ -1,6 +1,7 @@
 package com.fluxa.connector.data.api
 
 import com.fluxa.connector.data.download.FileDownloader
+import com.fluxa.connector.util.DiagnosticLogger
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
@@ -9,14 +10,28 @@ import java.util.concurrent.TimeUnit
 
 object ApiClientFactory {
 
-    fun createOkHttpClient(tokenProvider: () -> String?, terminalIdProvider: () -> String? = { null }): OkHttpClient {
-        val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+    private fun createRedactedLoggingInterceptor(): HttpLoggingInterceptor {
+        val logger = HttpLoggingInterceptor.Logger { message ->
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.INFO,
+                component = "HttpClient",
+                event = "HTTP_TRACE",
+                details = message
+            )
         }
+        return HttpLoggingInterceptor(logger).apply {
+            level = HttpLoggingInterceptor.Level.BASIC
+            redactHeader("x-api-key")
+            redactHeader("authorization")
+            redactHeader("cookie")
+            redactHeader("set-cookie")
+        }
+    }
 
+    fun createOkHttpClient(tokenProvider: () -> String?, terminalIdProvider: () -> String? = { null }): OkHttpClient {
         return OkHttpClient.Builder()
             .addInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider))
-            .addInterceptor(loggingInterceptor)
+            .addInterceptor(createRedactedLoggingInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
@@ -45,12 +60,9 @@ object ApiClientFactory {
         tokenProvider: () -> String?,
         terminalIdProvider: () -> String? = { null }
     ): FileDownloader {
-        val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.HEADERS
-        }
         val okHttpClient = OkHttpClient.Builder()
             .addInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider))
-            .addInterceptor(loggingInterceptor)
+            .addInterceptor(createRedactedLoggingInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)

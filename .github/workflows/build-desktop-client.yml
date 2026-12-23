@@ -2,12 +2,21 @@ name: Build FLUXA Desktop Connector
 
 on:
   push:
-    branches:
-      - main
+    paths:
+      - 'desktop-client/**'
+      - '.github/workflows/build-desktop-client.yml'
+  pull_request:
+    paths:
+      - 'desktop-client/**'
+      - '.github/workflows/build-desktop-client.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:
+    name: Build & Validate Windows Electron Connector
     runs-on: windows-latest
 
     defaults:
@@ -18,46 +27,62 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-
-      - name: Validate Root Dependency Lockfile
-        working-directory: .
-        run: npm ci
+          node-version: '22'
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm install
 
       - name: Typecheck Connector
-        run: npm run typecheck
+        run: npx tsc --noEmit
 
-      - name: Run Production Build
-        run: npm run build
+      - name: Run Connector Unit Tests
+        run: npx --yes tsx@4.23.1 --test tests/*.test.ts
 
-      - name: Verify Installer Existence
+      - name: Build Electron Main & Renderer
+        run: |
+          npm run build:electron
+          npx vite build
+
+      - name: Package Windows Installer & Unpacked App
+        run: npx electron-builder --win --publish never
+
+      - name: Verify Installer, PE Header & Unpacked pdf-to-printer/SumatraPDF
         shell: pwsh
         run: |
           $installerPath = "dist-app\FLUXA-Desktop-Connector-Setup-1.0.0.exe"
-          if (Test-Path $installerPath) {
-            Write-Host "Verification Success: Installer found at $installerPath"
-          } else {
-            Write-Error "Verification Failed: Installer NOT found at $installerPath"
-            exit 1
+          if (-not (Test-Path $installerPath)) {
+            throw "Verification Failed: Installer NOT found at $installerPath"
           }
+          Write-Host "Verification Success: Installer found at $installerPath"
 
-      - name: Verify Windows executable header and minimum size
-        shell: pwsh
-        run: |
-          $installerPath = "dist-app\FLUXA-Desktop-Connector-Setup-1.0.0.exe"
           $bytes = [System.IO.File]::ReadAllBytes($installerPath)
-          if ($bytes.Length -lt 1048576) { throw "Installer is unexpectedly small; refusing a JS-only artifact." }
-          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Installer is not a PE/MZ executable." }
+          if ($bytes.Length -lt 1048576) {
+            throw "Installer is unexpectedly small; refusing a JS-only artifact."
+          }
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Installer is not a PE/MZ executable."
+          }
           $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-          if ($peOffset -lt 0 -or $peOffset + 4 -gt $bytes.Length) { throw "Installer has an invalid PE header offset." }
+          if ($peOffset -lt 0 -or $peOffset + 4 -gt $bytes.Length) {
+            throw "Installer has an invalid PE header offset."
+          }
           if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0x00 -or $bytes[$peOffset + 3] -ne 0x00) {
             throw "Installer is not a valid PE executable."
+          }
+
+          $unpackedPtp = "dist-app\win-unpacked\resources\app.asar.unpacked\node_modules\pdf-to-printer"
+          if (-not (Test-Path $unpackedPtp)) {
+            throw "Verification Failed: app.asar.unpacked missing $unpackedPtp"
+          }
+          $sumatraBins = Get-ChildItem -Path $unpackedPtp -Recurse -Filter "SumatraPDF*.exe"
+          if (-not $sumatraBins -or $sumatraBins.Count -eq 0) {
+            throw "Verification Failed: No SumatraPDF*.exe binary found under $unpackedPtp"
+          }
+          foreach ($bin in $sumatraBins) {
+            Write-Host "Verified unpacked SumatraPDF binary: $($bin.FullName) ($($bin.Length) bytes)"
           }
 
       - name: Upload Installer Artifact
@@ -66,3 +91,11 @@ jobs:
           name: FLUXA-Desktop-Connector
           path: desktop-client/dist-app/FLUXA-Desktop-Connector-Setup-1.0.0.exe
           if-no-files-found: error
+
+      - name: Upload Unpacked Windows Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUXA-Desktop-Connector-Unpacked
+          path: desktop-client/dist-app/win-unpacked/**
+          if-no-files-found: error
+          retention-days: 14

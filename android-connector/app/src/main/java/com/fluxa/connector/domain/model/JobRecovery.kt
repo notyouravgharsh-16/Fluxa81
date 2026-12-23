@@ -11,3 +11,19 @@ fun recoverJobState(status: String, hasVerifiedSpool: Boolean, printerOnline: Bo
         if (printerOnline) JobState.READY else JobState.WAITING_FOR_PRINTER
     } else JobState.RECEIVED
 }
+
+/**
+ * Recovers job state using both cloud status and local crash-recovery journal state.
+ * When [blockedByLocalDispatch] is true, the job already entered hardware submission and must not auto-reprint.
+ */
+fun recoverJobState(
+    status: String,
+    hasVerifiedSpool: Boolean,
+    printerOnline: Boolean,
+    blockedByLocalDispatch: Boolean
+): JobState {
+    if (blockedByLocalDispatch && status.uppercase() !in setOf("COMPLETED", "FAILED", "STUCK", "CANCELLED")) {
+        return JobState.PROCESSING
+    }
+    return recoverJobState(status, hasVerifiedSpool, printerOnline)
+}

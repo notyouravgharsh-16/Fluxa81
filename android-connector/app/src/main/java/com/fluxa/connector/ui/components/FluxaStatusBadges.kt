@@ -115,7 +115,8 @@ fun FluxaJobStatusBadge(
     state: JobState,
     modifier: Modifier = Modifier,
     isPrinterOnline: Boolean = false,
-    isFileAvailable: Boolean = false
+    isFileAvailable: Boolean = false,
+    isOutcomeUncertain: Boolean = false
 ) {
     val (bgColor, textColor, label) = when (state) {
         JobState.RECEIVED -> Triple(Color(0x1A94A3B8), TextSecondary, "RECEIVED")
@@ -124,7 +125,11 @@ fun FluxaJobStatusBadge(
         JobState.CLAIMED -> Triple(Color(0x2638BDF8), TextCyan, "CLAIMED")
         JobState.DOWNLOADING -> Triple(Color(0x2606B6D4), FluxaCyan, "DOWNLOADING")
         JobState.VERIFYING -> Triple(Color(0x268B5CF6), FluxaViolet, "VERIFYING")
-        JobState.PROCESSING -> Triple(Color(0x268B5CF6), FluxaViolet, if (isFileAvailable) "FILE AVAILABLE" else "PROCESSING")
+        JobState.PROCESSING -> when {
+            isOutcomeUncertain -> Triple(Color(0x26F59E0B), StatusWarning, "SUBMITTED (UNCONFIRMED)")
+            isFileAvailable -> Triple(Color(0x268B5CF6), FluxaViolet, "FILE AVAILABLE")
+            else -> Triple(Color(0x268B5CF6), FluxaViolet, "PROCESSING")
+        }
         JobState.WAITING_FOR_PRINTER -> Triple(Color(0x26F59E0B), StatusWarning, "WAITING FOR PRINTER")
         JobState.READY -> if (isPrinterOnline) {
             Triple(Color(0x1A10B981), StatusOnline, "PRINTER READY")

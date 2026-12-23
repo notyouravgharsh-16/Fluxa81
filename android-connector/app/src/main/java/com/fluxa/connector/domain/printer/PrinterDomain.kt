@@ -8,7 +8,18 @@ import java.io.File
 
 data class PrinterCapabilities(
     val protocol: PrinterProtocol = PrinterProtocol.AUTO,
-    val documentFormats: Set<String> = emptySet()
+    val documentFormats: Set<String> = emptySet(),
+    val colorSupported: Boolean? = null,
+    val duplexSupported: Boolean? = null,
+    val supportedSides: Set<String> = emptySet(),
+    val supportedColorModes: Set<String> = emptySet(),
+    val supportedMedia: Set<String> = emptySet(),
+    val supportedResolutionsDpi: Set<String> = emptySet(),
+    val maxCopies: Int? = null,
+    val isAcceptingJobs: Boolean? = null,
+    val printerState: Int? = null,
+    val printerStateReasons: Set<String> = emptySet(),
+    val makeAndModel: String? = null
 )
 
 data class PrintConfig(
@@ -28,7 +39,9 @@ sealed class PrintResult {
         val pagesPrinted: Int,
         val transport: PrinterConnectionType,
         val bytesTransferred: Long,
-        val details: String = "Printed successfully"
+        val details: String = "Printed successfully",
+        val physicalCompletionConfirmed: Boolean = false,
+        val spoolerJobId: String? = null
     ) : PrintResult()
 
     data class Failure(
@@ -37,7 +50,8 @@ sealed class PrintResult {
         val message: String,
         val transport: PrinterConnectionType,
         val isRetryable: Boolean = false,
-        val cause: Throwable? = null
+        val cause: Throwable? = null,
+        val deliveryUncertain: Boolean = false
     ) : PrintResult()
 }
 

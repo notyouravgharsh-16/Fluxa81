@@ -33,7 +33,10 @@ data class CloudPrinterDto(
     @SerializedName("name") val name: String,
     @SerializedName("status") val status: String,
     @SerializedName("macAddress") val macAddress: String? = null,
-    @SerializedName("ipAddress") val ipAddress: String? = null
+    @SerializedName("ipAddress") val ipAddress: String? = null,
+    @SerializedName("connectorId") val connectorId: String? = null,
+    @SerializedName("driver") val driver: String? = null,
+    @SerializedName("connectionType") val connectionType: String? = null
 )
 
 /**
@@ -45,10 +48,15 @@ data class CloudJobDto(
     @SerializedName("status") val status: String,
     @SerializedName("copies") val copies: Int = 1,
     @SerializedName("color") val color: Boolean = false,
-    @SerializedName("duplex") val duplex: Boolean = true,
+    @SerializedName("duplex") val duplex: Boolean = false,
     @SerializedName("pageCount") val pageCount: Int? = 1,
     @SerializedName("estimatedCost") val estimatedCost: Double? = null,
     @SerializedName("printerId") val printerId: String? = null,
+    @SerializedName("claimedByConnectorId") val claimedByConnectorId: String? = null,
+    @SerializedName("claimExpiresAt") val claimExpiresAt: String? = null,
+    @SerializedName("currentPrintAttemptId") val currentPrintAttemptId: String? = null,
+    @SerializedName("lastSpoolerJobId") val lastSpoolerJobId: String? = null,
+    @SerializedName("fileCount") val fileCount: Int? = null,
     @SerializedName("files") val files: List<CloudFileDto> = emptyList(),
     @SerializedName("printer") val printer: CloudPrinterDto? = null,
     @SerializedName("documentUrl") val documentUrl: String? = null

@@ -10,7 +10,8 @@ data class RegisterPrinterRequest(
     @SerializedName("macAddress") val macAddress: String,
     @SerializedName("ipAddress") val ipAddress: String? = null,
     @SerializedName("brand") val brand: String? = null,
-    @SerializedName("model") val model: String? = null
+    @SerializedName("model") val model: String? = null,
+    @SerializedName("connectorId") val connectorId: String? = null
 )
 
 /**
@@ -57,7 +58,8 @@ data class CompositeHeartbeatRequest(
  * Payload sent to POST /api/v1/connector/jobs/{jobId}/claim
  */
 data class ClaimJobRequest(
-    @SerializedName("connectorId") val connectorId: String
+    @SerializedName("connectorId") val connectorId: String,
+    @SerializedName("printerId") val printerId: String? = null
 )
 
 /**
@@ -69,8 +71,10 @@ data class UpdateJobStatusRequest(
     @SerializedName("notes") val notes: String? = null,
     @SerializedName("printAttemptId") val printAttemptId: String? = null,
     @SerializedName("spoolerJobId") val spoolerJobId: String? = null,
-    @SerializedName("errorStage") val errorStage: String? = null,
-    @SerializedName("errorCode") val errorCode: String? = null
+    @SerializedName("errorStage") val errorStage: String? = null, // CLAIM, DOWNLOAD, VERIFY, NORMALIZE, DISCOVERY, SUBMIT, MONITOR, REPORT
+    @SerializedName("errorCode") val errorCode: String? = null,
+    @SerializedName("completionConfidence") val completionConfidence: String? = null, // VERIFIED_HARDWARE, UNCONFIRMED_TRANSPORT, AMBIGUOUS_AFTER_SUBMIT
+    @SerializedName("idempotencyKey") val idempotencyKey: String? = null
 )
 
 /**

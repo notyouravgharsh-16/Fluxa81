@@ -1,0 +1,62 @@
+name: CI Backend Contract & Typecheck
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'services/**'
+      - 'database/**'
+      - 'lib/**'
+      - 'prisma/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'tsconfig.backend.json'
+      - '.github/workflows/ci-backend.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'services/**'
+      - 'database/**'
+      - 'lib/**'
+      - 'prisma/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'tsconfig.backend.json'
+      - '.github/workflows/ci-backend.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-contract:
+    name: Backend Typecheck & Connector Contract Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Typecheck Backend
+        run: npx tsc -p tsconfig.backend.json --noEmit
+
+      - name: Run Connector Contract & Lifecycle Tests
+        env:
+          DATABASE_URL: ""
+          MONGODB_URI: ""
+          AUTH_SECRET: ""
+        run: npx tsx --test services/connector/cross-platform-contract.test.ts services/connector/connector-lifecycle.test.ts

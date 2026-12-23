@@ -19,30 +19,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Missing key or fileId" }, { status: 400 });
     }
 
-    // 1. Authorization check
-    let authorized = false;
-
-    // A. Check for valid signature (Signed URL)
-    if (storageKey && expires && signature) {
-      const isSignatureValid = verifyStorageSignature(storageKey, parseInt(expires), signature);
-      if (isSignatureValid) {
-        authorized = true;
-      }
-    }
-
-    // B. Check for Connector API Key
-    if (!authorized) {
-      const apiKey = req.headers.get("x-api-key");
-      if (apiKey) {
-        const auth = await verifyOrganizationApiKey(apiKey);
-        if (auth) {
-          // If we have an API key, we need to verify the file belongs to this organization
-          // We'll proceed to load the file record first.
-        }
-      }
-    }
-
-    // 2. Identify the file record in Prisma
+    // 1. Identify the file record in Prisma first, enforcing key/fileId consistency if both are supplied.
     const file = await prisma.printJobFile.findFirst({
       where: fileId ? { id: fileId } : { storageKey: storageKey! },
       include: {
@@ -55,6 +32,21 @@ export async function GET(req: NextRequest) {
     }
     if (!file.storageKey || !file.checksumSha256 || !file.storageVerifiedAt) {
       return NextResponse.json({ error: "BINARY_MISSING", code: "BINARY_MISSING" }, { status: 410 });
+    }
+    if (storageKey && file.storageKey !== storageKey) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    // 2. Authorization check
+    let authorized = false;
+
+    // A. Check for valid signature bound strictly to the resolved file.storageKey
+    if (expires && signature) {
+      const expiresNum = Number(expires);
+      const keyToVerify = storageKey || file.storageKey;
+      if (keyToVerify === file.storageKey && verifyStorageSignature(file.storageKey, expiresNum, signature)) {
+        authorized = true;
+      }
     }
 
     // C. Re-verify Connector API Key if not already authorized

@@ -121,17 +121,21 @@ fun FluxaJobItem(
                 FluxaJobStatusBadge(
                     state = job.state,
                     isPrinterOnline = isPrinterOnline,
-                    isFileAvailable = job.isFileAvailable
+                    isFileAvailable = job.isFileAvailable,
+                    isOutcomeUncertain = job.isPhysicalOutcomeUncertain
                 )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Metadata Badges Row: Pages, Copies, Color, Duplex, Size
+            // Metadata Badges Row: Pages, Copies, Color, Duplex, Size (+ multi-file count)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (job.files.size > 1) {
+                    JobMetaTag("${job.files.size} files", Icons.Default.Description)
+                }
                 JobMetaTag("${job.pages}p", Icons.Default.Layers)
                 JobMetaTag("${job.copies}x", Icons.Default.ContentCopy)
                 JobMetaTag(if (job.color) "Color" else "B&W", Icons.Default.Palette)

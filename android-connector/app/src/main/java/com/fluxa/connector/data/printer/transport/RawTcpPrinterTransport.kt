@@ -6,6 +6,7 @@ import com.fluxa.connector.domain.model.PrinterStatus
 import com.fluxa.connector.domain.printer.PrintConfig
 import com.fluxa.connector.domain.printer.PrintResult
 import com.fluxa.connector.domain.printer.PrinterEngine
+import com.fluxa.connector.domain.printer.PrinterProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -68,8 +69,18 @@ class RawTcpPrinterTransport(
             )
         }
 
+        if (config.documentFormat !in setOf("application/pdf", "application/vnd.fluxa.escpos")) {
+            return@withContext PrintResult.Failure(
+                jobId = jobId,
+                errorCode = "PRINTER_DOCUMENT_FORMAT_UNSUPPORTED",
+                message = "RAW TCP transport cannot safely stream unsupported format ${config.documentFormat}",
+                transport = transportType
+            )
+        }
+
         val port = printer.port ?: defaultPort
         var socket: Socket? = null
+        var bytesTransferred = 0L
         try {
             socket = Socket()
             socket.soTimeout = writeTimeoutMs
@@ -77,7 +88,6 @@ class RawTcpPrinterTransport(
 
             val outputStream = socket.getOutputStream()
             val totalSize = spoolFile.length()
-            var bytesTransferred = 0L
 
             FileInputStream(spoolFile).use { inputStream ->
                 val buffer = ByteArray(16 * 1024)
@@ -94,37 +104,52 @@ class RawTcpPrinterTransport(
 
             PrintResult.Success(
                 jobId = jobId,
-                pagesPrinted = 1,
+                pagesPrinted = 0,
                 transport = transportType,
                 bytesTransferred = bytesTransferred,
-                details = "Streamed $bytesTransferred bytes to $ip:$port"
+                details = "Streamed $bytesTransferred bytes to $ip:$port; physical output is not confirmed",
+                physicalCompletionConfirmed = false
             )
 
         } catch (e: SocketTimeoutException) {
+            val partial = bytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "TIMEOUT",
-                message = "Connection or write timed out to $ip:$port",
+                message = if (partial) {
+                    "TCP write timed out to $ip:$port after $bytesTransferred bytes; output is uncertain — verify printer before retrying"
+                } else {
+                    "Connection or write timed out to $ip:$port"
+                },
                 transport = transportType,
-                isRetryable = true,
-                cause = e
+                isRetryable = !partial,
+                cause = e,
+                deliveryUncertain = partial
             )
         } catch (e: IOException) {
+            val partial = bytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "SOCKET_ERROR",
-                message = "Network socket error communicating with $ip: ${e.localizedMessage}",
+                message = if (partial) {
+                    "Network socket error after $bytesTransferred bytes to $ip: ${e.localizedMessage}; inspect printer before retrying"
+                } else {
+                    "Network socket error communicating with $ip: ${e.localizedMessage}"
+                },
                 transport = transportType,
-                isRetryable = true,
-                cause = e
+                isRetryable = !partial,
+                cause = e,
+                deliveryUncertain = partial
             )
         } catch (e: Exception) {
+            val partial = bytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "TCP_ERROR",
                 message = "Failed to stream print payload: ${e.localizedMessage}",
                 transport = transportType,
-                cause = e
+                cause = e,
+                deliveryUncertain = partial
             )
         } finally {
             try {

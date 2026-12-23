@@ -1,22 +1,31 @@
 package com.fluxa.connector.data.printer
 
+import android.app.PendingIntent
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import com.fluxa.connector.data.printer.ipp.IppCapabilities
 import com.fluxa.connector.domain.model.PrinterConnectionType
 import com.fluxa.connector.domain.model.PrinterDeviceItem
+import com.fluxa.connector.domain.model.PrinterReadinessState
 import com.fluxa.connector.domain.model.PrinterStatus
+import com.fluxa.connector.domain.printer.PrinterCapabilities
 import com.fluxa.connector.domain.printer.PrinterDiscoveryRepository
 import com.fluxa.connector.domain.printer.PrinterProtocol
+import com.fluxa.connector.util.DiagnosticLogger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +62,11 @@ object BluetoothPrinterFilter {
     const val MAJOR_HEALTH = 0x0900
     const val MAJOR_UNCATEGORIZED = 0x1F00
 
+    // BluetoothDevice.DEVICE_TYPE_* constants (usable safely in pure JVM tests)
+    const val TYPE_CLASSIC = 1
+    const val TYPE_LE = 2
+    const val TYPE_DUAL = 3
+
     val REJECTED_MAJOR_CLASSES: Set<Int> = setOf(
         MAJOR_AUDIO_VIDEO,
         MAJOR_PHONE,
@@ -72,8 +86,14 @@ object BluetoothPrinterFilter {
         majorDeviceClass: Int?,
         deviceName: String?,
         uuidStrings: List<String>?,
-        hasRenderService: Boolean = false
+        hasRenderService: Boolean = false,
+        deviceType: Int? = null
     ): Boolean {
+        // Reject BLE-only devices: FLUXA Bluetooth transport requires Classic RFCOMM SPP.
+        if (deviceType == TYPE_LE) {
+            return false
+        }
+
         // 1. Explicitly REJECT non-printer major classes
         if (majorDeviceClass != null && majorDeviceClass in REJECTED_MAJOR_CLASSES) {
             return false
@@ -105,6 +125,11 @@ object BluetoothPrinterFilter {
     }
 
     fun isEligiblePrinter(device: BluetoothDevice): Boolean {
+        val deviceType = try {
+            device.type
+        } catch (_: SecurityException) {
+            null
+        }
         val bluetoothClass = try {
             device.bluetoothClass
         } catch (e: SecurityException) {
@@ -122,7 +147,7 @@ object BluetoothPrinterFilter {
             null
         }
         val hasRenderService = bluetoothClass?.hasService(BluetoothClass.Service.RENDER) == true
-        return isEligibleBluetoothDevice(majorClass, name, uuidStrings, hasRenderService)
+        return isEligibleBluetoothDevice(majorClass, name, uuidStrings, hasRenderService, deviceType)
     }
 
     fun detectBrand(name: String?): String {
@@ -159,10 +184,100 @@ class AndroidPrinterDiscoveryRepository(
     private val permissionRequested = ConcurrentHashMap.newKeySet<String>()
     private val scanMutex = Mutex()
     private val resolveMutex = Mutex()
+    private val discoveryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val profiles = context?.getSharedPreferences("printer_profiles", Context.MODE_PRIVATE)
     private var selectedKey: String? = profiles?.getString("default", null)
 
+    private val usbEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            when (intent.action) {
+                usbPermissionAction(ctx),
+                UsbManager.ACTION_USB_DEVICE_ATTACHED,
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    DiagnosticLogger.log(
+                        level = DiagnosticLogger.Level.INFO,
+                        component = "PrinterDiscovery",
+                        event = "USB_HARDWARE_EVENT",
+                        details = "${intent.action} granted=$granted"
+                    )
+                    discoveryScope.launch {
+                        scanUsbPrinters(ctx)
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        if (context != null) {
+            val filter = IntentFilter().apply {
+                addAction(usbPermissionAction(context))
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    usbEventReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+            }
+        }
+    }
+
+    fun unregisterReceivers() {
+        if (context != null) {
+            runCatching { context.unregisterReceiver(usbEventReceiver) }
+        }
+        discoveryScope.cancel()
+    }
+
+    private fun usbPermissionAction(ctx: Context) = "${ctx.packageName}.USB_PERMISSION"
+
     private fun profileKey(device: PrinterDeviceItem) = "${device.connectionType}:${device.macAddress}:${device.port ?: 0}"
+
+    private fun deriveReadinessState(device: PrinterDeviceItem): PrinterReadinessState {
+        if (device.readinessState == PrinterReadinessState.UNSUPPORTED) return PrinterReadinessState.UNSUPPORTED
+        if (device.readinessState == PrinterReadinessState.DISCOVERED &&
+            device.connectionType == PrinterConnectionType.USB_OTG &&
+            device.status == PrinterStatus.OFFLINE
+        ) {
+            return PrinterReadinessState.DISCOVERED
+        }
+        return when (device.status) {
+            PrinterStatus.BUSY -> PrinterReadinessState.BUSY
+            PrinterStatus.OFFLINE, PrinterStatus.ERROR, PrinterStatus.PAUSED, PrinterStatus.MAINTENANCE ->
+                PrinterReadinessState.OFFLINE
+            PrinterStatus.ONLINE -> {
+                val effectiveProtocol = device.protocol
+                when {
+                    effectiveProtocol == PrinterProtocol.PRINT_SERVICE ||
+                        effectiveProtocol == PrinterProtocol.RAW_PDF ||
+                        effectiveProtocol == PrinterProtocol.ESC_POS -> PrinterReadinessState.READY
+                    effectiveProtocol == PrinterProtocol.IPP &&
+                        device.documentFormats.isNotEmpty() -> PrinterReadinessState.READY
+                    effectiveProtocol == PrinterProtocol.IPP -> PrinterReadinessState.REACHABLE
+                    effectiveProtocol == PrinterProtocol.AUTO &&
+                        device.connectionType == PrinterConnectionType.NETWORK_IP &&
+                        "application/pdf" in device.documentFormats -> PrinterReadinessState.READY
+                    else -> PrinterReadinessState.DRIVER_REQUIRED
+                }
+            }
+        }
+    }
+
+    private fun deriveReadinessReason(device: PrinterDeviceItem, readiness: PrinterReadinessState): String? {
+        return when (readiness) {
+            PrinterReadinessState.UNSUPPORTED -> device.readinessReason ?: "Device does not expose a printable endpoint"
+            PrinterReadinessState.DRIVER_REQUIRED -> "Select printer protocol (RAW PDF, ESC/POS, or Android Print Service) in Devices"
+            PrinterReadinessState.DISCOVERED -> "USB permission required before printer can accept jobs"
+            PrinterReadinessState.REACHABLE -> "Endpoint reachable; awaiting capability confirmation"
+            PrinterReadinessState.OFFLINE -> device.readinessReason ?: "Printer is ${device.status.name.lowercase()}"
+            else -> null
+        }
+    }
 
     private fun publishDevices() {
         val list = discoveredMap.values.sortedBy { it.id }.map { it.copy(isDefault = profileKey(it) == selectedKey) }
@@ -175,9 +290,14 @@ class AndroidPrinterDiscoveryRepository(
         val savedProtocol = profiles?.getString("$key.protocol", null)?.let { saved ->
             PrinterProtocol.entries.firstOrNull { it.name == saved }
         }
-        discoveredMap[device.id] = device.copy(
+        val provisional = device.copy(
             protocol = savedProtocol ?: device.protocol,
             rasterWidthDots = profiles?.getInt("$key.width", 576) ?: 576
+        )
+        val readiness = deriveReadinessState(provisional)
+        discoveredMap[device.id] = provisional.copy(
+            readinessState = readiness,
+            readinessReason = provisional.readinessReason ?: deriveReadinessReason(provisional, readiness)
         )
         publishDevices()
     }
@@ -288,21 +408,33 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     internal fun probeIppEndpoint(targetHost: String, port: Int, timeoutMs: Int = 1000): Pair<String, Set<String>>? {
+        return probeIppDetails(targetHost, port, timeoutMs)?.let { (path, caps) -> path to caps.documentFormats }
+    }
+
+    internal fun probeIppDetails(
+        targetHost: String,
+        port: Int,
+        timeoutMs: Int = 1000,
+        useTls: Boolean = (port == 443)
+    ): Pair<String, PrinterCapabilities>? {
         val client = OkHttpClient.Builder()
             .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .build()
 
+        val httpScheme = if (useTls) "https" else "http"
+        val ippScheme = if (useTls) "ipps" else "ipp"
+
         for (path in IppCapabilities.CANDIDATE_PATHS) {
             try {
                 val url = okhttp3.HttpUrl.Builder()
-                    .scheme("http")
+                    .scheme(httpScheme)
                     .host(targetHost)
                     .port(port)
                     .encodedPath(path)
                     .build()
-                val uri = "ipp://$targetHost:$port$path"
+                val uri = "$ippScheme://$targetHost:$port$path"
                 val body = IppCapabilities.request(uri).toRequestBody("application/ipp".toMediaTypeOrNull())
                 val request = Request.Builder()
                     .url(url)
@@ -315,15 +447,15 @@ class AndroidPrinterDiscoveryRepository(
                     val ct = response.header("Content-Type")?.substringBefore(';')?.trim()
                     if (response.isSuccessful && ct == "application/ipp") {
                         val bytes = response.body?.bytes() ?: byteArrayOf()
-                        val formats = try {
-                            IppCapabilities.parse(bytes).documentFormats
-                        } catch (e: Exception) {
-                            emptySet()
+                        val caps = try {
+                            IppCapabilities.parse(bytes)
+                        } catch (_: Exception) {
+                            PrinterCapabilities(protocol = PrinterProtocol.IPP, documentFormats = emptySet())
                         }
-                        return Pair(path, formats)
+                        return Pair(path, caps)
                     }
                 }
-            } catch (ignored: Exception) {}
+            } catch (_: Exception) {}
         }
         return null
     }
@@ -348,30 +480,39 @@ class AndroidPrinterDiscoveryRepository(
                     val existing = discoveredMap[id631]
                     if (existing == null || existing.name.startsWith("IPP Printer (") || existing.name.startsWith("RAW Printer (") || existing.name.startsWith("Network Device (")) {
                         // Validate if port 631 actually responds to IPP on candidate paths
-                        val ippValidation = probeIppEndpoint(targetHost, 631)
+                        val ippValidation = probeIppDetails(targetHost, 631)
                         if (ippValidation != null) {
-                            val (workingPath, formats) = ippValidation
+                            val (workingPath, caps) = ippValidation
+                            val resolvedStatus = when {
+                                caps.isAcceptingJobs == false || caps.printerState == 5 -> PrinterStatus.OFFLINE
+                                caps.printerState == 4 -> PrinterStatus.BUSY
+                                else -> PrinterStatus.ONLINE
+                            }
+                            val resolvedModel = caps.makeAndModel ?: "IPP Network Printer"
+                            val resolvedBrand = caps.makeAndModel?.let { BluetoothPrinterFilter.detectBrand(it) } ?: "Network Printer"
                             val device = PrinterDeviceItem(
                                 id = id631,
-                                name = "IPP Printer ($targetHost:631)",
-                                brand = "Network Printer",
-                                model = "IPP Network Printer",
+                                name = caps.makeAndModel?.let { "$it ($targetHost)" } ?: "IPP Printer ($targetHost:631)",
+                                brand = resolvedBrand,
+                                model = resolvedModel,
                                 connectionType = PrinterConnectionType.NETWORK_IP,
                                 protocol = PrinterProtocol.IPP,
-                                documentFormats = formats,
+                                documentFormats = caps.documentFormats,
                                 secure = false,
-                                status = PrinterStatus.ONLINE,
+                                status = resolvedStatus,
                                 ipAddress = targetHost,
                                 port = 631,
                                 resourcePath = workingPath,
                                 macAddress = targetHost,
                                 isDefault = false,
                                 paperLevelPercent = 100,
-                                healthPercent = 100
+                                healthPercent = if (resolvedStatus == PrinterStatus.OFFLINE) 20 else 100,
+                                readinessReason = if (caps.printerStateReasons.isNotEmpty()) caps.printerStateReasons.joinToString() else null,
+                                capabilities = caps
                             )
                             addOrUpdateDevice(device)
                         } else if (is9100Open) {
-                            // Port 631 is open but does NOT speak IPP, while port 9100 is open -> register as RAW
+                            // Port 631 is open but does NOT speak IPP, while port 9100 is open -> register as RAW (needs driver confirmation)
                             val id9100 = "net_${targetHost}_9100"
                             val device = PrinterDeviceItem(
                                 id = id9100,
@@ -393,7 +534,7 @@ class AndroidPrinterDiscoveryRepository(
                             )
                             addOrUpdateDevice(device)
                         } else {
-                            // Port 631 is open (e.g. web portal) but not an IPP printer; never mark as IPP
+                            // Port 631 is open (e.g. web portal / router / NAS) but not an IPP printer; NEVER mark ONLINE or printable!
                             val device = PrinterDeviceItem(
                                 id = id631,
                                 name = "Network Device ($targetHost:631)",
@@ -403,14 +544,16 @@ class AndroidPrinterDiscoveryRepository(
                                 protocol = PrinterProtocol.AUTO,
                                 documentFormats = emptySet(),
                                 secure = false,
-                                status = PrinterStatus.ONLINE,
+                                status = PrinterStatus.OFFLINE,
                                 ipAddress = targetHost,
                                 port = 631,
                                 resourcePath = "",
                                 macAddress = targetHost,
                                 isDefault = false,
-                                paperLevelPercent = 100,
-                                healthPercent = 100
+                                paperLevelPercent = 0,
+                                healthPercent = 0,
+                                readinessState = PrinterReadinessState.UNSUPPORTED,
+                                readinessReason = "Port 631 responded over TCP but rejected IPP Get-Printer-Attributes"
                             )
                             addOrUpdateDevice(device)
                         }
@@ -531,47 +674,83 @@ class AndroidPrinterDiscoveryRepository(
         }
     }
 
+    private fun scanUsbPrinters(ctx: Context) {
+        val usbManager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+        val usbDevices = usbManager.deviceList?.values.orEmpty()
+        val connectedIds = mutableSetOf<String>()
+
+        usbDevices.forEach { dev ->
+            val hasPrinterInterface = (0 until dev.interfaceCount).any {
+                dev.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_PRINTER
+            }
+            if (!hasPrinterInterface) return@forEach
+
+            val permitted = usbManager.hasPermission(dev)
+            if (!permitted && permissionRequested.add(dev.deviceName)) {
+                val mutabilityFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_MUTABLE
+                } else {
+                    0
+                }
+                val permissionIntent = PendingIntent.getBroadcast(
+                    ctx,
+                    dev.deviceId,
+                    Intent(usbPermissionAction(ctx)).setPackage(ctx.packageName),
+                    mutabilityFlag or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                usbManager.requestPermission(dev, permissionIntent)
+            }
+
+            val safeSerial = if (permitted) {
+                runCatching { dev.serialNumber }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            val stableId = if (safeSerial != null) {
+                "usb_${dev.vendorId}_${dev.productId}_$safeSerial"
+            } else {
+                "usb_${dev.vendorId}_${dev.productId}_${dev.deviceId}"
+            }
+            val stableMac = buildString {
+                append("USB:")
+                append("%04x:%04x".format(Locale.US, dev.vendorId, dev.productId))
+                if (safeSerial != null) {
+                    append(":")
+                    append(safeSerial)
+                }
+            }
+            connectedIds.add(stableId)
+
+            val device = PrinterDeviceItem(
+                id = stableId,
+                name = dev.productName ?: "USB Printer (${"%04x:%04x".format(Locale.US, dev.vendorId, dev.productId)})",
+                brand = dev.manufacturerName ?: "USB",
+                model = dev.productName ?: "USB Printer",
+                connectionType = PrinterConnectionType.USB_OTG,
+                status = if (permitted) PrinterStatus.ONLINE else PrinterStatus.OFFLINE,
+                macAddress = stableMac,
+                isDefault = false,
+                paperLevelPercent = 100,
+                healthPercent = 100,
+                readinessState = if (permitted) PrinterReadinessState.DRIVER_REQUIRED else PrinterReadinessState.DISCOVERED,
+                usbVendorId = dev.vendorId,
+                usbProductId = dev.productId,
+                usbSerialNumber = safeSerial
+            )
+            addOrUpdateDevice(device)
+        }
+
+        discoveredMap.keys.removeAll { it.startsWith("usb_") && it !in connectedIds }
+        permissionRequested.retainAll(usbDevices.map { it.deviceName }.toSet())
+        publishDevices()
+    }
+
     override suspend fun scanPrinters(): Result<List<PrinterDeviceItem>> = withContext(Dispatchers.IO) {
         if (context == null) return@withContext Result.success(emptyList())
 
         scanMutex.withLock {
             // 1. Scan USB OTG Printers
-            val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
-            val usbDevices = usbManager?.deviceList?.values.orEmpty()
-            val connectedIds = usbDevices.map { "usb_${it.deviceId}" }.toSet()
-            discoveredMap.keys.removeAll { it.startsWith("usb_") && it !in connectedIds }
-            permissionRequested.retainAll(usbDevices.map { it.deviceName }.toSet())
-            publishDevices()
-            usbDevices.forEach { dev ->
-                for (i in 0 until dev.interfaceCount) {
-                    if (dev.getInterface(i).interfaceClass == UsbConstants.USB_CLASS_PRINTER) {
-                        val permitted = usbManager?.hasPermission(dev) == true
-                        if (!permitted && permissionRequested.add(dev.deviceName)) {
-                            val permissionIntent = android.app.PendingIntent.getBroadcast(
-                                context,
-                                dev.deviceId,
-                                android.content.Intent("${context.packageName}.USB_PERMISSION").setPackage(context.packageName),
-                                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                            )
-                            usbManager?.requestPermission(dev, permissionIntent)
-                        }
-                        val device = PrinterDeviceItem(
-                            id = "usb_${dev.deviceId}",
-                            name = dev.productName ?: "USB Printer",
-                            brand = dev.manufacturerName ?: "Unknown",
-                            model = dev.productName ?: "Thermal/Pos",
-                            connectionType = PrinterConnectionType.USB_OTG,
-                            status = if (permitted) PrinterStatus.ONLINE else PrinterStatus.OFFLINE,
-                            macAddress = dev.deviceName,
-                            isDefault = false,
-                            paperLevelPercent = 100,
-                            healthPercent = 100
-                        )
-                        addOrUpdateDevice(device)
-                        break
-                    }
-                }
-            }
+            scanUsbPrinters(context)
 
             // 2. Scan Bluetooth Devices with strict printer filtering
             val bluetoothAllowed = if (Build.VERSION.SDK_INT >= 31) {
@@ -643,7 +822,12 @@ class AndroidPrinterDiscoveryRepository(
         if (rasterWidthDots !in setOf(384, 576)) return Result.failure(IllegalArgumentException("Unsupported thermal width"))
         val key = profileKey(device)
         profiles?.edit()?.putString("$key.protocol", protocol.name)?.putInt("$key.width", rasterWidthDots)?.apply()
-        discoveredMap[printerId] = device.copy(protocol = protocol, rasterWidthDots = rasterWidthDots)
+        val updatedBase = device.copy(protocol = protocol, rasterWidthDots = rasterWidthDots, readinessReason = null)
+        val readiness = deriveReadinessState(updatedBase)
+        discoveredMap[printerId] = updatedBase.copy(
+            readinessState = readiness,
+            readinessReason = deriveReadinessReason(updatedBase, readiness)
+        )
         return setDefaultPrinter(printerId)
     }
 
@@ -652,9 +836,34 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     override suspend fun testConnection(printer: PrinterDeviceItem): Result<PrinterStatus> {
-        val ip = printer.ipAddress ?: return Result.success(PrinterStatus.OFFLINE)
-        val port = printer.port ?: if (printer.connectionType == PrinterConnectionType.IPP) 631 else 9100
-        val ok = checkTcpPort(ip, port)
-        return Result.success(if (ok) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
+        return when (printer.connectionType) {
+            PrinterConnectionType.USB_OTG -> {
+                val usbManager = context?.getSystemService(Context.USB_SERVICE) as? UsbManager
+                    ?: return Result.success(PrinterStatus.OFFLINE)
+                val match = usbManager.deviceList.values.firstOrNull { dev ->
+                    (printer.usbVendorId != null && printer.usbProductId != null &&
+                        dev.vendorId == printer.usbVendorId && dev.productId == printer.usbProductId) ||
+                        dev.deviceName == printer.macAddress
+                }
+                Result.success(if (match != null && usbManager.hasPermission(match)) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
+            }
+            PrinterConnectionType.BLUETOOTH_SPP -> {
+                val adapter = (context?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                val paired = try {
+                    adapter?.isEnabled == true && adapter.bondedDevices.orEmpty().any {
+                        it.address.equals(printer.macAddress, ignoreCase = true)
+                    }
+                } catch (_: SecurityException) {
+                    false
+                }
+                Result.success(if (paired) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
+            }
+            PrinterConnectionType.IPP, PrinterConnectionType.NETWORK_IP -> {
+                val ip = printer.ipAddress ?: return Result.success(PrinterStatus.OFFLINE)
+                val port = printer.port ?: if (printer.connectionType == PrinterConnectionType.IPP) 631 else 9100
+                val ok = checkTcpPort(ip, port)
+                Result.success(if (ok) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
+            }
+        }
     }
 }

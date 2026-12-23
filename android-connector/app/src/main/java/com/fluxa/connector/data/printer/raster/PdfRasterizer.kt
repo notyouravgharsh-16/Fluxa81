@@ -57,6 +57,7 @@ object PdfRasterizer {
         pdfFile: File,
         targetWidthDots: Int = WIDTH_80MM_DOTS,
         luminanceThreshold: Int = 160,
+        pageRange: String? = null,
         onPage: (pageIndex: Int, totalPages: Int, escPosData: ByteArray) -> Unit
     ): Int {
         if (!pdfFile.exists() || pdfFile.length() == 0L) {
@@ -66,6 +67,9 @@ object PdfRasterizer {
         require(targetWidthDots in 1..2048)
 
         if (!DocumentRenderer.isPdf(pdfFile)) {
+            if (!pageRange.isNullOrBlank()) {
+                DocumentRenderer.parsePageRange(pageRange, 1)
+            }
             val encoded = rasterSafely(pdfFile) {
                 val source = DocumentRenderer.renderPage(pdfFile, 0, maxDimension = targetWidthDots * 2)
                 var bitmap: Bitmap? = null
@@ -106,9 +110,11 @@ object PdfRasterizer {
                     require(count > 0) { "PDF has no pages" }
                     count
                 }
-                for (pageIndex in 0 until totalPages) {
+                val selectedPages = DocumentRenderer.parsePageRange(pageRange, totalPages)
+                selectedPages.forEachIndexed { idx, pageIndex ->
                     val encoded = rasterSafely(pdfFile) {
                         pdfRenderer.openPage(pageIndex).use { page ->
+                            require(page.width > 0 && page.height > 0) { "PDF page ${pageIndex + 1} has invalid zero dimensions" }
                             val height = (page.height.toLong() * targetWidthDots / page.width)
                                 .coerceAtLeast(1).toInt()
                             if (height > 16384) {
@@ -122,7 +128,7 @@ object PdfRasterizer {
                                     width = targetWidthDots,
                                     height = height,
                                     packedBitmap = convertBitmapTo1BitMonochrome(bitmap, luminanceThreshold),
-                                    cut = pageIndex == totalPages - 1
+                                    cut = idx == selectedPages.lastIndex
                                 )
                             } finally {
                                 if (!bitmap.isRecycled) bitmap.recycle()
@@ -130,9 +136,9 @@ object PdfRasterizer {
                         }
                     }
                     // Propagate render AND transport failures. Never substitute a blank receipt.
-                    onPage(pageIndex, totalPages, encoded)
+                    onPage(idx, selectedPages.size, encoded)
                 }
-                totalPages
+                selectedPages.size
             }
         }
     }

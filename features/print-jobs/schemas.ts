@@ -7,13 +7,21 @@ export const printJobStatusValues = [
   "VALIDATING",
   "QUEUED",
   "ASSIGNED",
-  "PRINTING",
   "READY",
   "OTP_GENERATED",
+  "OTP_VERIFIED",
+  "WAITING_FOR_PRINTER",
+  "RELEASED",
+  "CLAIMED",
+  "PROCESSING",
+  "PRINT_SUBMITTED",
+  "PRINTING",
+  "PRINT_COMPLETED",
   "COLLECTED",
   "COMPLETED",
   "CANCELLED",
   "FAILED",
+  "STUCK",
 ] as const;
 
 export const printJobQuerySchema = z.object({

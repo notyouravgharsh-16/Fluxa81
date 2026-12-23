@@ -44,7 +44,11 @@ export async function POST(req: NextRequest) {
       }, { status: 200 });
     }
   } catch (error: any) {
+    const msg = error?.message || "Heartbeat failed";
+    if (msg === "CONNECTOR_ORGANIZATION_MISMATCH" || msg === "CONNECTOR_IDENTITY_CONFLICT") {
+      return NextResponse.json({ error: msg, code: msg }, { status: 403 });
+    }
     console.error("Connector heartbeat error:", error);
-    return NextResponse.json({ error: error.message || "Heartbeat failed" }, { status: 400 });
+    return NextResponse.json({ error: msg }, { status: 400 });
   }
 }

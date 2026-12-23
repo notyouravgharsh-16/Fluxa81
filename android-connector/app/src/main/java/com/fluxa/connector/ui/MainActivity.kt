@@ -12,9 +12,11 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import com.fluxa.connector.FluxaApp
 import com.fluxa.connector.domain.model.ConnectionStatus
 import com.fluxa.connector.domain.model.JobState
 import com.fluxa.connector.domain.model.PrinterStatus
+import com.fluxa.connector.service.ConnectorForegroundService
 import com.fluxa.connector.ui.components.*
 import com.fluxa.connector.ui.screens.*
 import com.fluxa.connector.ui.theme.FluxaTheme
@@ -49,17 +51,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { /* Service starts regardless; permission controls Android 13+ notification visibility */ }
+
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        if ((application as? FluxaApp)?.secureStorage?.isPaired() == true) {
+            ConnectorForegroundService.startOrSchedule(this)
+        }
         viewModel.onForegroundResumed()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if ((application as? FluxaApp)?.secureStorage?.isPaired() == true) {
+            ensureNotificationPermissionIfNeeded()
+            ConnectorForegroundService.startOrSchedule(this)
+        }
         setContent {
             FluxaTheme {
                 val uiState by viewModel.uiState.collectAsState()
                 val snackbarHostState = remember { SnackbarHostState() }
+
+                LaunchedEffect(uiState.connectionStatus) {
+                    val paired = (application as? FluxaApp)?.secureStorage?.isPaired() == true
+                    when {
+                        paired && uiState.connectionStatus != ConnectionStatus.UNPAIRED -> {
+                            ensureNotificationPermissionIfNeeded()
+                            ConnectorForegroundService.startOrSchedule(this@MainActivity)
+                        }
+                        !paired && uiState.connectionStatus == ConnectionStatus.UNPAIRED -> {
+                            ConnectorForegroundService.stop(this@MainActivity)
+                        }
+                    }
+                }
 
                 LaunchedEffect(uiState.snackbarMessage) {
                     uiState.snackbarMessage?.let { message ->

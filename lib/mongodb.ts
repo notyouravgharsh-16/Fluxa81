@@ -1,13 +1,9 @@
 import { MongoClient, GridFSBucket, Db } from "mongodb";
 
-const uri = process.env.MONGODB_URI;
-const dbName = process.env.MONGODB_DATABASE || "fluxa_storage";
-
-interface GlobalMongo {
+const globalWithMongo = global as typeof globalThis & {
   _mongoClientPromise?: Promise<MongoClient>;
-}
-
-const globalWithMongo = global as typeof globalThis & GlobalMongo;
+  _mongoUri?: string;
+};
 
 const mongoOptions = {
   serverSelectionTimeoutMS: 5000,
@@ -17,26 +13,32 @@ const mongoOptions = {
   maxIdleTimeMS: 10000, // Close idle connections before NAT drops them
 };
 
-function createMockClient(): MongoClient {
-  return new Proxy({}, {
-    get: (_, prop) => prop === 'db' ? () => new Proxy({}, {
-      get: (__, p2) => p2 === 'collection' ? () => new Proxy({}, {
-        get: () => async () => []
-      }) : async () => []
-    }) : async () => []
-  }) as unknown as MongoClient;
+export function validateMongoConfig(env: NodeJS.ProcessEnv = process.env): {
+  uri: string;
+  dbName: string;
+} {
+  const uri = env.MONGODB_URI?.trim();
+  if (!uri) {
+    throw new Error(
+      "CONFIGURATION_ERROR: MONGODB_URI is missing. Refusing silent GridFS mock fallback."
+    );
+  }
+  const dbName = env.MONGODB_DATABASE?.trim() || "fluxa_storage";
+  return { uri, dbName };
 }
 
-function getConnectedClientPromise(): Promise<MongoClient> {
-  if (!uri) {
-    return Promise.resolve(createMockClient());
-  }
+export function getConnectedClientPromise(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<MongoClient> {
+  const { uri } = validateMongoConfig(env);
 
-  if (!globalWithMongo._mongoClientPromise) {
+  if (!globalWithMongo._mongoClientPromise || globalWithMongo._mongoUri !== uri) {
     const client = new MongoClient(uri, mongoOptions);
+    globalWithMongo._mongoUri = uri;
     globalWithMongo._mongoClientPromise = client.connect().catch((err) => {
       // Clear cached rejected promise so subsequent requests can retry
       globalWithMongo._mongoClientPromise = undefined;
+      globalWithMongo._mongoUri = undefined;
       throw err;
     });
   }
@@ -44,24 +46,28 @@ function getConnectedClientPromise(): Promise<MongoClient> {
   return globalWithMongo._mongoClientPromise;
 }
 
-const clientPromise: Promise<MongoClient> = uri
+const clientPromise: Promise<MongoClient> = process.env.MONGODB_URI?.trim()
   ? getConnectedClientPromise()
-  : Promise.resolve(createMockClient());
+  : Promise.reject(
+      new Error("CONFIGURATION_ERROR: MONGODB_URI is missing. GridFS is unconfigured.")
+    );
+// Prevent an unhandled rejection crash at module load when Next evaluates build-time imports;
+// callers awaiting getDb()/getGridFSBucket()/clientPromise still receive the explicit rejection.
+clientPromise.catch(() => undefined);
 
-export async function getDb(): Promise<Db> {
-  const client = await getConnectedClientPromise();
+export async function getDb(env: NodeJS.ProcessEnv = process.env): Promise<Db> {
+  const { dbName } = validateMongoConfig(env);
+  const client = await getConnectedClientPromise(env);
   return client.db(dbName);
 }
 
-export async function getGridFSBucket(): Promise<GridFSBucket> {
-  const db = await getDb();
-  if (!uri) {
-    return new Proxy({}, { get: () => () => ({}) }) as any;
-  }
+export async function getGridFSBucket(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<GridFSBucket> {
+  const db = await getDb(env);
   return new GridFSBucket(db, {
     bucketName: "print_files",
   });
 }
 
 export default clientPromise;
-

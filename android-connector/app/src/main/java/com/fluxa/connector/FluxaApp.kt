@@ -4,11 +4,13 @@ import android.app.Activity
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import com.fluxa.connector.data.printer.AndroidPrinterDiscoveryRepository
 import com.fluxa.connector.data.printer.CompositePrinterEngine
 import com.fluxa.connector.data.repository.NetworkConnectorRepository
+import com.fluxa.connector.data.spool.LocalJobStateStore
 import com.fluxa.connector.data.spool.LocalSpoolStorage
 import com.fluxa.connector.data.storage.SecureStorage
 import com.fluxa.connector.domain.printer.PrinterDiscoveryRepository
@@ -23,6 +25,9 @@ class FluxaApp : Application() {
         private set
 
     lateinit var spoolStorage: SpoolStorage
+        private set
+
+    lateinit var localJobStateStore: LocalJobStateStore
         private set
 
     lateinit var printerEngine: PrinterPrintRepository
@@ -46,6 +51,7 @@ class FluxaApp : Application() {
         registerActivityTracker()
         secureStorage = SecureStorage(this)
         spoolStorage = LocalSpoolStorage(cacheDir)
+        localJobStateStore = LocalJobStateStore(this)
         printerEngine = CompositePrinterEngine(
             context = this,
             activityProvider = { currentResumedActivity },
@@ -58,9 +64,10 @@ class FluxaApp : Application() {
             spoolStorage = spoolStorage,
             printerEngine = printerEngine,
             printerDiscovery = printerDiscovery,
-            isForegroundPrintUiAvailable = { currentResumedActivity != null }
+            isForegroundPrintUiAvailable = { currentResumedActivity != null },
+            jobStateStore = localJobStateStore
         )
-        createNotificationChannel()
+        ensureNotificationChannel(this)
     }
 
     private fun registerActivityTracker() {
@@ -88,26 +95,26 @@ class FluxaApp : Application() {
         })
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
-                setShowBadge(false)
-            }
-
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
-        }
-    }
-
     companion object {
         const val CHANNEL_ID = "fluxa_connector_daemon"
 
         lateinit var instance: FluxaApp
             private set
+
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.notification_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = context.getString(R.string.notification_channel_desc)
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
     }
 }

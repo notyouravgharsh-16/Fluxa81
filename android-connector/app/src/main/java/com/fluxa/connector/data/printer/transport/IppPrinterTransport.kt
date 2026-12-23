@@ -308,14 +308,15 @@ class IppPrinterTransport(
         return@withContext try {
             onProgress(1, 1, 0.2f)
 
-            // Encode RFC 8010 compliant binary IPP Print-Job request packet
+            // Encode RFC 8010 compliant binary IPP Print-Job request packet using discovered capabilities
             val ippPacketBytes = IppPacketEncoder.encodePrintJobRequest(
                 printerUri = printerUri,
                 jobName = "FLUXA_Job_$jobId",
                 pdfFile = spoolFile,
                 documentFormat = config.documentFormat,
                 config = config,
-                includeDocument = false
+                includeDocument = false,
+                capabilities = printer.capabilities
             )
 
             val mediaType = "application/ipp".toMediaTypeOrNull()
@@ -383,13 +384,51 @@ class IppPrinterTransport(
                 }
 
                 if (ippResponse.isSuccess) {
+                    val printJobAttrs = IppPacketEncoder.parseJobAttributes(responseBodyBytes)
+                    val ippJobId = printJobAttrs.jobId
+                    val spoolerJobId = ippJobId?.toString()
+                    var finalAttrs = printJobAttrs
+
+                    if (finalAttrs.jobState in setOf(7, 8)) {
+                        return@withContext PrintResult.Failure(
+                            jobId = jobId,
+                            errorCode = "IPP_JOB_ABORTED",
+                            message = "Printer rejected or aborted job #$ippJobId (${finalAttrs.jobStateReasons.joinToString().ifBlank { "state=${finalAttrs.jobState}" }})",
+                            transport = transportType,
+                            deliveryUncertain = false
+                        )
+                    }
+
+                    if (ippJobId != null && finalAttrs.jobState != 9) {
+                        finalAttrs = pollJobCompletion(ippEndpointUrl, printerUri, ippJobId, finalAttrs)
+                        if (finalAttrs.jobState in setOf(7, 8)) {
+                            return@withContext PrintResult.Failure(
+                                jobId = jobId,
+                                errorCode = "IPP_JOB_ABORTED",
+                                message = "Printer canceled or aborted job #$ippJobId (${finalAttrs.jobStateReasons.joinToString().ifBlank { "state=${finalAttrs.jobState}" }})",
+                                transport = transportType,
+                                deliveryUncertain = false
+                            )
+                        }
+                    }
+
+                    val confirmedComplete = finalAttrs.jobState == 9
+                    val pagesConfirmed = if (confirmedComplete) (finalAttrs.impressionsCompleted ?: 1).coerceAtLeast(1) else 0
+                    val detailsText = if (confirmedComplete) {
+                        "Confirmed completed on IPP endpoint $ippEndpointUrl (${ippResponse.statusMessage}, jobId=$ippJobId)"
+                    } else {
+                        "Submitted to IPP endpoint $ippEndpointUrl (${ippResponse.statusMessage})"
+                    }
+
                     onProgress(1, 1, 1.0f)
                     PrintResult.Success(
                         jobId = jobId,
-                        pagesPrinted = 0, // IPP acceptance is not evidence of physical output.
+                        pagesPrinted = pagesConfirmed,
                         transport = transportType,
                         bytesTransferred = requestBody.contentLength(),
-                        details = "Submitted to IPP endpoint $ippEndpointUrl (${ippResponse.statusMessage})"
+                        details = detailsText,
+                        physicalCompletionConfirmed = confirmedComplete,
+                        spoolerJobId = spoolerJobId
                     )
                 } else {
                     PrintResult.Failure(
@@ -411,5 +450,48 @@ class IppPrinterTransport(
                 cause = e
             )
         }
+    }
+
+    private suspend fun pollJobCompletion(
+        ippEndpointUrl: String,
+        printerUri: String,
+        ippJobId: Int,
+        initialAttrs: IppPacketEncoder.IppJobAttributes
+    ): IppPacketEncoder.IppJobAttributes {
+        var latest = initialAttrs
+        val maxPolls = 4
+        for (attempt in 0 until maxPolls) {
+            try {
+                val requestId = 100 + attempt
+                val queryBytes = IppPacketEncoder.encodeGetJobAttributesRequest(
+                    printerUri = printerUri,
+                    jobId = ippJobId,
+                    requestId = requestId
+                )
+                val req = Request.Builder()
+                    .url(ippEndpointUrl)
+                    .post(queryBytes.toRequestBody("application/ipp".toMediaTypeOrNull()))
+                    .addHeader("Content-Type", "application/ipp")
+                    .addHeader("User-Agent", "FLUXA-Android-IPP/2.0")
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return latest
+                    val ct = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                    if (ct != "application/ipp") return latest
+                    val bytes = resp.body?.bytes() ?: return latest
+                    val status = IppPacketEncoder.parseResponseStatus(bytes)
+                    if (!status.isSuccess) return latest
+                    latest = IppPacketEncoder.parseJobAttributes(bytes)
+                    if (latest.jobState in setOf(7, 8, 9)) {
+                        return latest
+                    }
+                }
+            } catch (_: Exception) {
+                return latest
+            }
+            kotlinx.coroutines.delay(500L)
+        }
+        return latest
     }
 }

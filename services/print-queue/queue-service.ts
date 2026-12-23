@@ -86,32 +86,56 @@ export async function claimOnlinePrinterForJob(organizationId: string) {
 }
 
 export async function processWaitingJobs(organizationId: string) {
-  // 1. Find all jobs waiting for printer or verified but not printing
+  // 1. Find all jobs waiting for printer, verified, or queued diagnostic test prints ready for release
   const pendingJobs = await prisma.printJob.findMany({
     where: {
       organizationId,
-      status: { in: ["OTP_VERIFIED", "WAITING_FOR_PRINTER"] },
+      OR: [
+        { status: { in: ["OTP_VERIFIED", "WAITING_FOR_PRINTER"] } },
+        {
+          status: "QUEUED",
+          title: { startsWith: "FLUXA Diagnostic Test Page" },
+        },
+      ],
     },
     orderBy: { createdAt: "asc" },
   });
 
   if (pendingJobs.length === 0) return;
 
-  // 2. Try to claim printers for jobs
+  // 2. Try to claim online printers for jobs
   for (const job of pendingJobs) {
-    const printer = await claimOnlinePrinterForJob(organizationId);
-    if (!printer) break; // No more printers available
+    let targetPrinter: { id: string; name: string } | null = null;
+
+    // Prefer already-assigned online printer if specified on the job (never steal across devices)
+    if (job.printerId) {
+      targetPrinter = await prisma.printer.findFirst({
+        where: {
+          id: job.printerId,
+          organizationId,
+          status: "ONLINE",
+          deletedAt: null,
+        },
+        select: { id: true, name: true },
+      });
+      if (!targetPrinter) {
+        continue;
+      }
+    } else {
+      targetPrinter = await claimOnlinePrinterForJob(organizationId);
+      if (!targetPrinter) break; // No more printers available
+    }
 
     await prisma.printJob.update({
       where: { id: job.id, organizationId },
       data: {
         status: "RELEASED",
-        printerId: printer.id,
+        printerId: targetPrinter.id,
         events: {
           create: {
             fromStatus: job.status,
             toStatus: "RELEASED",
-            note: `Automated background trigger: Printer "${printer.name}" became available. Job is now released for connector claim.`,
+            note: `Automated release trigger: Printer "${targetPrinter.name}" is available. Job is now released for connector claim.`,
           },
         },
       },

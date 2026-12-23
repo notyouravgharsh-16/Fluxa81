@@ -1,91 +1,58 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
-import * as path from 'path';
-import * as os from 'os';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as fsPromises from 'fs/promises';
-import { pipeline } from 'stream/promises';
-import { Readable } from 'stream';
-
+import * as os from 'os';
+import * as path from 'path';
 import Store from 'electron-store';
 import { autoUpdater } from 'electron-updater';
-import * as myCrypto from 'crypto';
-import { spawn } from 'child_process';
+import {
+  cleanupJobTempDir,
+  cleanupStaleTempFiles,
+  downloadAndVerifyFile,
+  getJobTempDir,
+  verifyBinarySignature,
+} from './download';
+import { JobJournal, type JournalFileEntry } from './journal';
 import { normalizeDocument } from './normalization';
-import { monitorPrintJob, getWindowsPrintJobs } from './spooler';
+import { executeWindowsSilentPrint } from './print-engine';
+import {
+  buildStableHardwareKey,
+  detectPrinterBrand,
+  inferConnectionType,
+  isVirtualNonPhysicalPrinter,
+  mapWindowsPrinterStatus,
+  mergeSystemPrinterLists,
+  queryPrinterSupportedPaperSizes,
+  queryWindowsPrintersViaPowerShell,
+  toLogicalPrinter,
+} from './printer-discovery';
+import {
+  redact,
+  sanitizeFileSegment,
+  sanitizeLogMessage,
+  sanitizePrinterUpdate,
+  validateBackendUrl,
+} from './security';
+import {
+  matchesSpoolerDocumentName,
+  monitorPrintJob,
+  queryWindowsPrintJobs,
+  type PrintStatusResult,
+  type SpoolerStatusDetails,
+} from './spooler';
+import type {
+  Analytics,
+  CanonicalErrorStage,
+  CanonicalJobStatus,
+  CompletionConfidence,
+  ConnectorStore,
+  Job,
+  JobFileDescriptor,
+  LogEntry,
+  Printer,
+  SystemPrinterInfo,
+} from './types';
 
-
-
-interface Printer {
-  id: string;
-  name: string;
-  status: string;
-  priority: number;
-  supportsColor: boolean;
-  supportedSizes: string[];
-  speedMsPerPage: number;
-  enabled: boolean;
-  health: number;
-  macAddress?: string;
-  ipAddress?: string;
-  connectionType?: string;
-}
-
-interface Job {
-  id: string;
-  title: string;
-  status: string;
-  timestamp: string;
-  overridePrinterId?: string;
-  requiresColor?: boolean;
-  paperSize: string;
-  printerId?: string;
-  revenue?: number;
-  pages?: number;
-  mimeType?: string;
-  documentUrl?: string;
-  copies?: number;
-  duplex?: boolean;
-  expectedSize?: number;
-  checksumSha256?: string;
-}
-
-interface LogEntry {
-  id: string;
-  time: string;
-  message: string;
-  type: string;
-  component?: string;
-  status?: string;
-  details?: any;
-}
-
-interface Analytics {
-  totalPrints: number;
-  revenue: number;
-  color: number;
-  bw: number;
-  pages: number;
-  totalTime: number;
-}
-
-type ConnectorStore = {
-  printers: Printer[];
-  jobs: Job[];
-  analytics: Analytics;
-  logs: LogEntry[];
-  workspaceToken: string;
-  organizationName: string;
-  organizationId: string;
-  connectorId: string;
-  connectorStatus: string;
-  lastSync: string;
-  backendUrl: string;
-};
-
-// electron-store 11 exposes the persisted object through `store`; its public
-// TypeScript contract no longer includes the inherited Conf get/set methods.
-// Keep all access behind typed helpers so configuration remains validated at
-// compile time and changes are persisted through electron-store itself.
 const store = new Store<ConnectorStore>({
   encryptionKey: process.env.FLUXA_ENCRYPTION_KEY || 'FLUXA_SECURE_ENCLAVE_KEY_2026',
   name: 'fluxa-secure-db',
@@ -97,11 +64,11 @@ const store = new Store<ConnectorStore>({
     workspaceToken: '',
     organizationName: '',
     organizationId: '',
-    connectorId: myCrypto.randomUUID(),
+    connectorId: crypto.randomUUID(),
     connectorStatus: 'STARTING',
     lastSync: '',
-    backendUrl: process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app'
-  }
+    backendUrl: process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app',
+  },
 });
 
 const getStoreValue = <Key extends keyof ConnectorStore>(key: Key): ConnectorStore[Key] => store.store[key];
@@ -116,944 +83,1144 @@ const getLogs = () => getStoreValue('logs');
 
 let syncInterval: NodeJS.Timeout | null = null;
 let mainWindow: BrowserWindow | null = null;
+let journal: JobJournal;
+let isSyncInFlight = false;
+let consecutiveFailures = 0;
 
-function redact(obj: any): any {
-  if (!obj || typeof obj !== 'object') return obj;
-  if (Array.isArray(obj)) return obj.map(redact);
-  const redacted: any = {};
-  for (const [key, value] of Object.entries(obj)) {
-    const lowerKey = key.toLowerCase();
-    if (lowerKey.includes('token') || lowerKey.includes('key') || lowerKey.includes('secret') || lowerKey.includes('password')) {
-      redacted[key] = '[REDACTED]';
-    } else if (typeof value === 'string' && (value.includes('?token=') || value.includes('X-Amz-Signature='))) {
-      redacted[key] = '[REDACTED_URL]';
-    } else if (typeof value === 'object') {
-      redacted[key] = redact(value);
-    } else {
-      redacted[key] = value;
-    }
-  }
-  return redacted;
+const activeJobIds = new Set<string>();
+const printerQueues = new Map<string, Promise<void>>();
+
+function getTempRoot(): string {
+  return path.join(app.getPath('userData'), 'temp');
 }
 
-function addLog(msg: string, type = 'info', component = 'System', status = 'OK', details: any = {}) {
-  // Sanitize message to prevent exposing tokens
-  const cleanMsg = msg.replace(/FLX-TOK-[A-Z0-9-]+/g, '[REDACTED_TOKEN]');
-  const redactedDetails = redact(details);
-  const logs = getStoreValue('logs') as LogEntry[];
-  logs.push({ id: myCrypto.randomUUID(), time: new Date().toISOString(), message: cleanMsg, type, component, status, details: redactedDetails });
-  
-  // Keep last 500 logs
-  const trimmedLogs = logs.slice(-500);
-  setStoreValue('logs', trimmedLogs);
+function getJournalPath(): string {
+  return path.join(app.getPath('userData'), 'job-journal.json');
 }
 
-function updateCloudStatus(jobId: string, status: string, notes?: string) {
-  const token = getStoreValue('workspaceToken') as string;
-  const backendUrl = getStoreValue('backendUrl') as string;
-  const connectorId = getStoreValue('connectorId') as string;
-  
-  if (token && connectorId) {
-    fetch(`${backendUrl}/api/v1/connector/jobs/${jobId}/status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-      body: JSON.stringify({ 
-        status, 
-        connectorId,
-        notes: notes || `Status update: ${status}` 
-      })
-    }).catch(e => console.error("Cloud status update failed:", e));
-  }
+function addLog(msg: string, type = 'info', component = 'System', status = 'OK', details: Record<string, unknown> = {}) {
+  const cleanMsg = sanitizeLogMessage(msg);
+  const redactedDetails = redact(details) as Record<string, unknown>;
+  const logs = [...getLogs()];
+  logs.push({
+    id: crypto.randomUUID(),
+    time: new Date().toISOString(),
+    message: cleanMsg,
+    type,
+    component,
+    status,
+    details: redactedDetails,
+  });
+  setStoreValue('logs', logs.slice(-500));
 }
 
-function handleSpoolerUpdate(jobId: string, status: string, details?: any) {
-  const jobs = getStoreValue('jobs') as Job[];
-  const job = jobs.find(j => j.id === jobId);
-  if (!job) return;
-
-  const analytics = getStoreValue('analytics') as any;
-
-  if (status === 'PRINTING') {
-     addLog(`[TRACE_CLIENT_PRINT] SPOOLER_JOB_ACTIVE`, 'info', 'SpoolerMonitor', 'OK', { jobId, ...details });
-     if (job.status !== 'Printing') {
-       job.status = 'Printing';
-       setStoreValue('jobs', jobs);
-     }
-  } else if (status === 'COMPLETED') {
-     addLog(`[TRACE_CLIENT_PRINT] SPOOLER_JOB_COMPLETED`, 'success', 'SpoolerMonitor', 'Success', { jobId, ...details });
-     job.status = 'Completed';
-     analytics.totalPrints++;
-     analytics.revenue += job.revenue || 0;
-     analytics.pages += job.pages || 1;
-     if (job.requiresColor) analytics.color++; else analytics.bw++;
-     setStoreValue('analytics', analytics);
-     setStoreValue('jobs', jobs);
-     updateCloudStatus(jobId, 'COMPLETED', 'Job completed successfully via Windows Spooler.');
-  } else if (status === 'FAILED') {
-     addLog(`[TRACE_CLIENT_PRINT] SPOOLER_JOB_FAILED`, 'error', 'SpoolerMonitor', 'Failed', { jobId, ...details });
-     job.status = 'Failed';
-     setStoreValue('jobs', jobs);
-     updateCloudStatus(jobId, 'FAILED', details?.message || details?.errorCode || 'Job failed in Windows Spooler.');
-  } else if (status === 'TIMEOUT') {
-     addLog(`[TRACE_CLIENT_PRINT] PRINT_TIMEOUT`, 'warning', 'SpoolerMonitor', 'Timeout', { jobId, ...details });
-     job.status = 'Failed';
-     setStoreValue('jobs', jobs);
-     updateCloudStatus(jobId, 'FAILED', 'Print job timed out in spooler.');
-  }
-  
-  if (mainWindow) {
-    syncRendererState();
-  }
+function updateLocalJob(jobId: string, updater: (job: Job) => Job): Job | undefined {
+  let updated: Job | undefined;
+  const next = getJobs().map((j) => {
+    if (j.id !== jobId) return j;
+    updated = { ...updater(j), updatedAt: new Date().toISOString() };
+    return updated;
+  });
+  setStoreValue('jobs', next);
+  syncRendererState();
+  return updated;
 }
 
-async function reconcileJobs() {
-  addLog('Reconciling active jobs...', 'info', 'Recovery');
-  const jobs = getStoreValue('jobs') as Job[];
-  const printers = getStoreValue('printers') as Printer[];
-
-  for (const job of jobs) {
-    if (job.status === 'Printing') {
-      addLog(`Reconciling job ${job.id}...`, 'info', 'Recovery');
-      const targetPrinter = printers.find(p => p.id === job.printerId || p.id === job.overridePrinterId);
-      
-      if (!targetPrinter) {
-        addLog(`Printer not found for job ${job.id} during recovery.`, 'error', 'Recovery');
-        continue;
+function serializeOnPrinter(printerSystemName: string, task: () => Promise<void>): Promise<void> {
+  const prev = printerQueues.get(printerSystemName) || Promise.resolve();
+  const next = prev
+    .catch(() => undefined)
+    .then(task)
+    .finally(() => {
+      if (printerQueues.get(printerSystemName) === next) {
+        printerQueues.delete(printerSystemName);
       }
-
-      const activeJobs = await getWindowsPrintJobs(targetPrinter.name);
-      const myJob = activeJobs.find(j => j.documentName.includes(`FLUXA_JOB_${job.id}`));
-
-      if (myJob) {
-        addLog(`Job ${job.id} found in spooler. Resuming monitor.`, 'info', 'Recovery');
-        monitorPrintJob(job.id, targetPrinter.name, (status, details) => {
-          handleSpoolerUpdate(job.id, status, details);
-        });
-      } else {
-        addLog(`Job ${job.id} not found in spooler during recovery. Marking as failed (Unknown State).`, 'warning', 'Recovery');
-        job.status = 'Failed';
-        setStoreValue('jobs', jobs);
-        updateCloudStatus(job.id, 'FAILED', 'Status unknown after connector restart.');
-      }
-    }
-  }
+    });
+  printerQueues.set(printerSystemName, next);
+  return next;
 }
+
 function getWorkspaceConfigObj() {
-  const token = getStoreValue('workspaceToken') as string;
-  const printers = getStoreValue('printers') as Printer[] || [];
+  const token = getStoreValue('workspaceToken');
+  const printers = getPrinters() || [];
   return {
-    token,
-    organizationName: getStoreValue('organizationName') as string,
-    organizationId: getStoreValue('organizationId') as string,
-    lastSync: getStoreValue('lastSync') as string,
-    backendUrl: getStoreValue('backendUrl') as string,
+    token: token ? '[PAIRED]' : '',
+    organizationName: getStoreValue('organizationName'),
+    organizationId: getStoreValue('organizationId'),
+    connectorId: getStoreValue('connectorId'),
+    lastSync: getStoreValue('lastSync'),
+    backendUrl: getStoreValue('backendUrl'),
     printerCount: printers.length,
-    isPaired: !!token,
-    connectorStatus: getStoreValue('connectorStatus') as string
+    isPaired: Boolean(token),
+    connectorStatus: getStoreValue('connectorStatus'),
   };
 }
 
 function syncRendererState() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send('sync-state', {
     printers: getPrinters(),
     jobs: getJobs(),
     analytics: getAnalytics(),
     logs: getLogs().slice(-100),
-    workspaceConfig: getWorkspaceConfigObj()
+    workspaceConfig: getWorkspaceConfigObj(),
   });
 }
 
-async function triggerAutomaticDeviceScan(token: string, backendUrl: string, win: BrowserWindow) {
-  addLog('Initializing Automatic Device Scan via Windows API...', 'info', 'Scanner', 'In Progress');
-  
-  let systemPrinters: any[] = [];
+function inferCanonicalErrorStage(errorCode: string): CanonicalErrorStage {
+  const code = String(errorCode || '').toUpperCase();
+  if (code.includes('CLAIM')) return 'CLAIM';
+  if (code.includes('CHECKSUM') || code.includes('VALIDATION') || code.includes('SIGNATURE') || code.includes('INVALID_CONTENT_TYPE')) return 'VERIFY';
+  if (code.includes('DOWNLOAD') || code.includes('DISK_SPACE') || code.includes('FILE_TOO_LARGE') || code.includes('FILE_SIZE_EXCEEDED') || code.includes('URL_MISSING')) return 'DOWNLOAD';
+  if (code.includes('NORMALIZ') || code.includes('PDF_') || code.includes('IMAGE_') || code.includes('WEBP_') || code.includes('CONVERTER') || code.includes('FORMAT')) return 'NORMALIZE';
+  if (code.includes('PRINTER_NOT_FOUND') || code.includes('PRINTER_DISABLED') || code.includes('PRINTER_AMBIGUOUS')) return 'DISCOVERY';
+  if (code.includes('SPOOLER') || code.includes('PAPER_') || code.includes('USER_INTERVENTION') || code.includes('OFFLINE') || code.includes('MONITOR') || code.includes('TIMEOUT')) return 'MONITOR';
+  if (code.includes('SUMATRA') || code.includes('PRINT_SUBMISSION') || code.includes('RENDER_') || code.includes('LOAD_FAILED') || code.includes('PAGE_RANGE')) return 'SUBMIT';
+  return 'REPORT';
+}
+
+async function updateCloudStatus(
+  jobId: string,
+  status: CanonicalJobStatus,
+  options: {
+    notes?: string;
+    printAttemptId?: string;
+    spoolerJobId?: string;
+    errorStage?: CanonicalErrorStage;
+    errorCode?: string;
+    completionConfidence?: CompletionConfidence;
+    idempotencyKey?: string;
+  } = {}
+): Promise<boolean> {
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
+  const connectorId = getStoreValue('connectorId');
+  if (!token || !connectorId) return false;
+
   try {
-    systemPrinters = await win.webContents.getPrintersAsync();
+    const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'x-connector-id': connectorId,
+      },
+      body: JSON.stringify({
+        status,
+        connectorId,
+        notes: options.notes ? sanitizeLogMessage(options.notes) : `Status update: ${status}`,
+        ...(options.printAttemptId ? { printAttemptId: options.printAttemptId } : {}),
+        ...(options.spoolerJobId ? { spoolerJobId: String(options.spoolerJobId) } : {}),
+        ...(options.errorStage ? { errorStage: options.errorStage } : {}),
+        ...(options.errorCode ? { errorCode: options.errorCode } : {}),
+        ...(options.completionConfidence ? { completionConfidence: options.completionConfidence } : {}),
+        ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      }),
+    });
+    if (!response.ok) {
+      addLog(`Cloud status update (${status}) rejected: HTTP ${response.status}`, 'warn', 'Cloud', 'Warning', {
+        jobId,
+        status,
+        httpStatus: response.status,
+      });
+      return false;
+    }
+    return true;
   } catch (err: any) {
-    addLog(`Failed to query system printers: ${err.message}`, 'error', 'Scanner', 'Failed');
-    return;
+    addLog(`Cloud status update (${status}) failed: ${err?.message || err}`, 'warn', 'Cloud', 'Warning', { jobId });
+    return false;
   }
+}
+
+async function recordCloudEvent(
+  jobId: string,
+  event: string,
+  note: string,
+  metadata?: Record<string, unknown>
+): Promise<void> {
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
+  const connectorId = getStoreValue('connectorId');
+  if (!token || !connectorId) return;
+
+  try {
+    await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'x-connector-id': connectorId,
+      },
+      body: JSON.stringify({
+        connectorId,
+        event,
+        note: sanitizeLogMessage(note),
+        ...(metadata ? { metadata: redact(metadata) } : {}),
+      }),
+    });
+  } catch {
+    // Event tracing is best-effort alongside authoritative status & local journal
+  }
+}
+
+async function discoverSystemPrinters(win: BrowserWindow | null): Promise<SystemPrinterInfo[]> {
+  let electronPrinters: SystemPrinterInfo[] = [];
+  if (win && !win.isDestroyed()) {
+    try {
+      const rawList = await win.webContents.getPrintersAsync();
+      electronPrinters = rawList.map((p: any) => ({
+        name: p.name,
+        displayName: p.displayName || p.name,
+        description: p.description || undefined,
+        status: p.status,
+        rawStatus: p.status,
+        isDefault: Boolean(p.isDefault),
+        options: p.options,
+      }));
+    } catch (err: any) {
+      addLog(`Electron printer enumeration failed: ${err?.message || err}`, 'warn', 'Scanner', 'Warning');
+    }
+  }
+
+  let psPrinters: SystemPrinterInfo[] = [];
+  if (process.platform === 'win32') {
+    const psRes = await queryWindowsPrintersViaPowerShell();
+    if (psRes.ok) {
+      psPrinters = psRes.printers;
+    } else if (psRes.error) {
+      addLog(`PowerShell Get-Printer unavailable (${psRes.error}); using Electron printer list`, 'warn', 'Scanner', 'Warning');
+    }
+  }
+
+  return mergeSystemPrinterLists(electronPrinters, psPrinters);
+}
+
+async function registerSingleSystemPrinter(
+  p: SystemPrinterInfo,
+  token: string,
+  backendUrl: string,
+  connectorId: string
+): Promise<Printer | null> {
+  const hardwareKey = buildStableHardwareKey(p);
+  const brand = detectPrinterBrand(p.name, p.driverName);
+  const connectionType = inferConnectionType(p.portName);
+  const ipMatch = (p.portName || '').match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+
+  const response = await fetch(`${backendUrl}/api/v1/connector/register`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': token,
+      'x-connector-id': connectorId,
+    },
+    body: JSON.stringify({
+      name: p.displayName || p.name,
+      macAddress: hardwareKey,
+      ipAddress: ipMatch ? ipMatch[1] : 'local',
+      brand,
+      model: p.driverName || p.name,
+      connectorId,
+    }),
+  });
+
+  if (!response.ok) {
+    const errData = (await response.json().catch(() => ({}))) as any;
+    addLog(`Register failed for ${p.name}: ${errData.error || `HTTP ${response.status}`}`, 'warn', 'Provisioning', 'Failed');
+    return null;
+  }
+
+  const result = (await response.json().catch(() => ({}))) as any;
+  const supportedSizes =
+    process.platform === 'win32' ? await queryPrinterSupportedPaperSizes(p.name) : [];
+  const enriched: SystemPrinterInfo = {
+    ...p,
+    supportedSizes: supportedSizes.length > 0 ? supportedSizes : p.supportedSizes,
+  };
+
+  const printers = [...getPrinters()];
+  const existingIdx = printers.findIndex(
+    (item) => item.hardwareKey === hardwareKey || item.systemName === p.name || item.macAddress === hardwareKey
+  );
+  const existing = existingIdx >= 0 ? printers[existingIdx] : undefined;
+  const logical = toLogicalPrinter(enriched, result.printer?.id || crypto.randomUUID(), existing);
+
+  if (existingIdx >= 0) {
+    printers[existingIdx] = logical;
+  } else {
+    printers.push(logical);
+  }
+  setStoreValue('printers', printers);
+  addLog(`Paired printer ${logical.name} (system: ${logical.systemName}) with FLUXA Cloud.`, 'success', 'Provisioning', 'Success', {
+    printerId: logical.id,
+    driverName: logical.driverName,
+    portName: logical.portName,
+  });
+  return logical;
+}
+
+async function triggerAutomaticDeviceScan(token: string, backendUrl: string, win: BrowserWindow | null) {
+  addLog('Initializing Automatic Device Scan via Windows Print Spooler + Electron API...', 'info', 'Scanner', 'In Progress');
+  const connectorId = getStoreValue('connectorId');
+  const systemPrinters = await discoverSystemPrinters(win);
 
   let uploadedCount = 0;
   for (const p of systemPrinters) {
-    addLog(`Discovered physical device: ${p.name}`, 'info', 'Scanner', 'OK');
-    
+    if (isVirtualNonPhysicalPrinter(p)) {
+      addLog(`Skipping virtual printer during auto-scan: ${p.name}`, 'info', 'Scanner', 'Skipped');
+      continue;
+    }
     try {
-      const response = await fetch(`${backendUrl}/api/v1/connector/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-        body: JSON.stringify({ name: p.name, macAddress: p.name, ipAddress: 'local', brand: 'System', model: p.name })
-      });
-      if (response.ok) {
-        const result = await response.json() as any;
-        addLog(`Successfully paired printer ${p.name} with FLUXA Cloud.`, 'success', 'Provisioning', 'Success');
-        
-        const printers = getPrinters();
-        const existing = printers.find(existing => existing.name === p.name);
-        if (!existing) {
-          printers.push({
-            id: result.printer?.id || myCrypto.randomUUID(),
-            name: p.name,
-            status: p.status === 0 ? 'ONLINE' : 'OFFLINE',
-            priority: 5,
-            supportsColor: true,
-            supportedSizes: ['A4', 'Letter'],
-            speedMsPerPage: 1500,
-            enabled: true,
-            health: 100,
-            macAddress: p.name,
-            ipAddress: 'local',
-            connectionType: p.isDefault ? 'DEFAULT' : 'USB'
-          });
-          setStoreValue('printers', printers);
-        }
-        uploadedCount++;
-      } else {
-        const errData = await response.json() as any;
-        addLog(`Register failed for ${p.name}: ${errData.error || 'Server error'}`, 'warn', 'Provisioning', 'Failed');
-      }
+      const registered = await registerSingleSystemPrinter(p, token, backendUrl, connectorId);
+      if (registered) uploadedCount++;
     } catch (err: any) {
-      addLog(`Failed to pair ${p.name} on cloud: ${err.message}`, 'error', 'Provisioning', 'Failed');
+      addLog(`Failed to pair ${p.name}: ${err?.message || err}`, 'error', 'Provisioning', 'Failed');
     }
   }
 
   setStoreValue('lastSync', new Date().toISOString());
-  addLog(`Automatic Device Scan completed. ${uploadedCount} printers synchronized.`, 'success', 'Scanner', 'Completed');
+  addLog(`Automatic Device Scan completed. ${uploadedCount} printer(s) synchronized.`, 'success', 'Scanner', 'Completed');
   syncRendererState();
 }
 
-async function verifyBinarySignature(filePath: string, mimeType: string): Promise<{ success: boolean; reason?: string }> {
-  try {
-    const handle = await fsPromises.open(filePath, 'r');
-    const buffer = Buffer.alloc(8);
-    const { bytesRead } = await handle.read(buffer, 0, 8, 0);
-    await handle.close();
+function resolveTargetPrinter(job: Job): { printer?: Printer; reason?: string; errorCode?: string } {
+  const printers = getPrinters();
+  const explicitKey = job.overridePrinterId || job.printerId;
 
-    if (bytesRead < 4) return { success: false, reason: 'FILE_TOO_SMALL' };
-
-    // PDF: %PDF-
-    if (mimeType === 'application/pdf' || filePath.endsWith('.pdf')) {
-      const isPdf = buffer.toString('utf8', 0, 4) === '%PDF';
-      return isPdf ? { success: true } : { success: false, reason: 'INVALID_PDF_SIGNATURE' };
+  if (explicitKey) {
+    const matched = printers.find(
+      (p) =>
+        p.id === explicitKey ||
+        p.hardwareKey === explicitKey ||
+        p.macAddress === explicitKey ||
+        p.systemName === explicitKey ||
+        p.name === explicitKey
+    );
+    if (!matched) {
+      return {
+        errorCode: 'PRINTER_NOT_FOUND',
+        reason: `Assigned printer "${explicitKey}" is not installed on this Windows connector.`,
+      };
     }
-
-    // PNG: \x89PNG
-    if (mimeType === 'image/png' || filePath.endsWith('.png')) {
-      const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47;
-      return isPng ? { success: true } : { success: false, reason: 'INVALID_PNG_SIGNATURE' };
+    if (!matched.enabled) {
+      return {
+        errorCode: 'PRINTER_DISABLED',
+        reason: `Assigned printer "${matched.name}" is disabled locally.`,
+      };
     }
+    return { printer: matched };
+  }
 
-    // JPEG: \xFF\xD8\xFF
-    if (mimeType === 'image/jpeg' || filePath.endsWith('.jpg') || filePath.endsWith('.jpeg')) {
-      const isJpeg = buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF;
-      return isJpeg ? { success: true } : { success: false, reason: 'INVALID_JPEG_SIGNATURE' };
-    }
+  const eligible = printers
+    .filter(
+      (p) =>
+        p.enabled &&
+        (job.requiresColor ? p.supportsColor : true) &&
+        (!job.paperSize || p.supportedSizes.length === 0 || p.supportedSizes.some((s) => s.toLowerCase().includes(job.paperSize.toLowerCase())))
+    )
+    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)) || b.priority - a.priority);
 
-    // WEBP: RIFF....WEBP
-    if (mimeType === 'image/webp' || filePath.endsWith('.webp')) {
-      const isWebp = buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP';
-      return isWebp ? { success: true } : { success: false, reason: 'INVALID_WEBP_SIGNATURE' };
-    }
+  const online = eligible.filter((p) => p.status === 'ONLINE');
+  if (online.length === 1) return { printer: online[0] };
+  const explicitDefault = online.find((p) => p.isDefault);
+  if (explicitDefault) return { printer: explicitDefault };
+  if (online.length > 1) {
+    return {
+      errorCode: 'PRINTER_AMBIGUOUS',
+      reason: `Multiple online printers (${online.length}) match job requirements and no default printer is designated.`,
+    };
+  }
+  if (eligible.length > 0) {
+    return { printer: eligible[0] }; // Checked for ONLINE/OFFLINE/PAUSED/BUSY before dispatch
+  }
+  return {
+    errorCode: 'PRINTER_NOT_FOUND',
+    reason: 'No compatible Windows printer configured on this connector.',
+  };
+}
 
-    return { success: true }; // Fallback for unknown but non-empty files
-  } catch (err: any) {
-    return { success: false, reason: `READ_ERROR: ${err.message}` };
+function extractJobFiles(rawJob: any): JobFileDescriptor[] {
+  if (Array.isArray(rawJob.files) && rawJob.files.length > 0) {
+    return rawJob.files.map((f: any, idx: number) => ({
+      id: String(f.id || `file_${idx}`),
+      fileIndex: idx,
+      fileName: String(f.fileName || `document_${idx + 1}.pdf`),
+      fileSize: typeof f.fileSize === 'number' ? f.fileSize : undefined,
+      mimeType: String(f.mimeType || 'application/pdf'),
+      checksumSha256: typeof f.checksumSha256 === 'string' ? f.checksumSha256 : undefined,
+      url: typeof f.url === 'string' ? f.url : idx === 0 ? rawJob.documentUrl : undefined,
+    }));
+  }
+  if (typeof rawJob.documentUrl === 'string' && rawJob.documentUrl.trim()) {
+    return [
+      {
+        id: String(`${rawJob.id}_f0`),
+        fileIndex: 0,
+        fileName: String(rawJob.title || 'document.pdf'),
+        fileSize: typeof rawJob.expectedSize === 'number' ? rawJob.expectedSize : undefined,
+        mimeType: String(rawJob.mimeType || 'application/pdf'),
+        checksumSha256: typeof rawJob.checksumSha256 === 'string' ? rawJob.checksumSha256 : undefined,
+        url: rawJob.documentUrl,
+      },
+    ];
+  }
+  return [];
+}
+
+function extensionForMime(mimeType: string): string {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower === 'image/png') return 'png';
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'image/webp') return 'webp';
+  return 'pdf';
+}
+
+function handleMonitorUpdate(jobId: string, status: PrintStatusResult, details?: SpoolerStatusDetails) {
+  if (status === 'PRINTING') {
+    journal.upsert(jobId, {
+      phase: 'PRINTING',
+      spoolerJobId: details?.spoolerJobId != null ? String(details.spoolerJobId) : undefined,
+    });
+    updateLocalJob(jobId, (j) => ({
+      ...j,
+      status: 'Printing',
+      spoolerJobId: details?.spoolerJobId != null ? String(details.spoolerJobId) : j.spoolerJobId,
+    }));
+  } else if (status === 'COMPLETED') {
+    addLog('[TRACE_CLIENT_PRINT] SPOOLER_JOB_COMPLETED', 'success', 'SpoolerMonitor', 'Success', {
+      jobId,
+      ...details,
+    });
+  } else if (status === 'FAILED') {
+    journal.upsert(jobId, {
+      phase: 'FAILED',
+      spoolerJobId: details?.spoolerJobId != null ? String(details.spoolerJobId) : undefined,
+      errorCode: details?.errorCode,
+      errorMessage: details?.message,
+    });
+    addLog('[TRACE_CLIENT_PRINT] SPOOLER_JOB_FAILED', 'error', 'SpoolerMonitor', 'Failed', {
+      jobId,
+      ...details,
+    });
+  } else if (status === 'NEEDS_RECONCILIATION' || status === 'TIMEOUT') {
+    journal.upsert(jobId, {
+      phase: 'NEEDS_RECONCILIATION',
+      spoolerJobId: details?.spoolerJobId != null ? String(details.spoolerJobId) : undefined,
+      errorCode: details?.errorCode,
+      errorMessage: details?.message,
+    });
+    addLog('[TRACE_CLIENT_PRINT] SPOOLER_OUTCOME_AMBIGUOUS', 'warn', 'SpoolerMonitor', 'Ambiguous', {
+      jobId,
+      ...details,
+    });
   }
 }
 
-async function downloadFile(url: string, destPath: string, jobId: string, expectedSize?: number, checksumSha256?: string): Promise<{ success: boolean; error?: string; httpStatus?: number; contentType?: string; size?: number }> {
-  const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB Limit
-  const spoolDir = path.dirname(destPath);
-  
-  if (!fs.existsSync(spoolDir)) {
-    await fsPromises.mkdir(spoolDir, { recursive: true });
-  }
+async function reconcileJobs() {
+  addLog('Reconciling persisted in-flight jobs against Windows Print Spooler...', 'info', 'Recovery');
+  const inFlight = journal.getInFlightReconciliationJobs();
+  const printers = getPrinters();
 
-  // Handle relative URLs returned from backend
-  let downloadUrl = url;
-  if (downloadUrl.startsWith('/')) {
-    const backendUrl = (getStoreValue('backendUrl') as string) || 'https://fluxa8.vercel.app';
-    downloadUrl = `${backendUrl.replace(/\/$/, '')}${downloadUrl}`;
-  }
+  for (const entry of inFlight) {
+    const printerSystemName =
+      entry.targetSystemName ||
+      printers.find((p) => p.id === entry.targetPrinterId)?.systemName;
 
-  // Disk space protection (Node 18.15.0+)
-  try {
-    const stats = await fsPromises.statfs(spoolDir);
-    const freeSpace = stats.bavail * stats.bsize;
-    if (freeSpace < MAX_FILE_SIZE * 2) { // Maintain safety margin
-      addLog(`[TRACE_CLIENT_DOWNLOAD] DOWNLOAD_REJECTED: Insufficient disk space`, 'error', 'Downloader', 'Rejected', { jobId, freeSpace });
-      return { success: false, error: 'INSUFFICIENT_DISK_SPACE' };
-    }
-  } catch (err) {
-    // Statfs might fail on some platforms/mounts, proceed but log warning
-    addLog(`[TRACE_CLIENT_DOWNLOAD] DISK_SPACE_CHECK_WARNING`, 'warning', 'Downloader', 'OK', { jobId, error: (err as any).message });
-  }
-
-  const tempPath = `${destPath}.tmp`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s timeout
-  
-  try {
-    addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_DOWNLOAD_STARTED`, 'info', 'Downloader', 'In Progress', { jobId, url: downloadUrl.substring(0, 50) + '...' });
-    
-    const token = getStoreValue('workspaceToken') as string;
-    const headers: Record<string, string> = {};
-    if (token) {
-      headers['x-api-key'] = token;
-    }
-
-    const response = await fetch(downloadUrl, { headers, signal: controller.signal });
-    clearTimeout(timeoutId);
-    
-    const httpStatus = response.status;
-    const contentType = response.headers.get('content-type') || 'application/octet-stream';
-    const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
-
-    if (contentLength > MAX_FILE_SIZE) {
-      addLog(`[TRACE_CLIENT_DOWNLOAD] DOWNLOAD_REJECTED: File too large`, 'error', 'Downloader', 'Rejected', { jobId, contentLength });
-      return { success: false, error: 'FILE_TOO_LARGE' };
-    }
-
-    const responseMimeType = contentType.split(';', 1)[0].trim().toLowerCase();
-    const allowedTypes = ['application/pdf', 'image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
-    if (!allowedTypes.includes(responseMimeType) && !responseMimeType.includes('octet-stream')) {
-        addLog(`[TRACE_CLIENT_DOWNLOAD] DOWNLOAD_REJECTED: Invalid content type`, 'warning', 'Downloader', 'Rejected', { jobId, contentType });
-    }
-
-    addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_DOWNLOAD_HTTP_RESPONSE`, 'info', 'Downloader', 'OK', { jobId, httpStatus, contentType, contentLength });
-
-    if (!response.ok) {
-      return { success: false, error: 'DOCUMENT_DOWNLOAD_HTTP_ERROR', httpStatus };
-    }
-
-    if (!response.body) {
-      return { success: false, error: 'DOCUMENT_DOWNLOAD_EMPTY', httpStatus };
-    }
-
-    let downloadedSize = 0;
-    const fileStream = fs.createWriteStream(tempPath);
-    
-    // Stream response chunks directly to disk
-    await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream), async function* (source) {
-      for await (const chunk of source) {
-        downloadedSize += chunk.length;
-        if (downloadedSize > MAX_FILE_SIZE) {
-          controller.abort();
-          throw new Error('FILE_SIZE_EXCEEDED');
-        }
-        yield chunk;
-      }
-    }, fileStream);
-    
-    const stats = await fsPromises.stat(tempPath);
-    if (stats.size === 0) {
-      await fsPromises.unlink(tempPath).catch(() => {});
-      return { success: false, error: 'DOCUMENT_DOWNLOAD_EMPTY', httpStatus };
-    }
-    if (expectedSize !== undefined && stats.size !== expectedSize) {
-      await fsPromises.unlink(tempPath).catch(() => {});
-      return { success: false, error: 'DOCUMENT_SIZE_MISMATCH', httpStatus };
-    }
-    if (checksumSha256) {
-      const actualChecksum = myCrypto.createHash('sha256').update(await fsPromises.readFile(tempPath)).digest('hex');
-      if (actualChecksum !== checksumSha256) {
-        await fsPromises.unlink(tempPath).catch(() => {});
-        return { success: false, error: 'DOCUMENT_CHECKSUM_MISMATCH', httpStatus };
-      }
-    }
-
-    // Finalize file
-    if (fs.existsSync(destPath)) await fsPromises.unlink(destPath);
-    await fsPromises.rename(tempPath, destPath);
-
-    addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_DOWNLOAD_COMPLETED`, 'success', 'Downloader', 'Success', { jobId, actualSize: stats.size });
-    return { success: true, size: stats.size, contentType, httpStatus };
-  } catch (err: any) {
-    clearTimeout(timeoutId);
-    if (fs.existsSync(tempPath)) await fsPromises.unlink(tempPath).catch(() => {});
-    const errorType = err.message === 'FILE_SIZE_EXCEEDED' ? 'FILE_SIZE_EXCEEDED' : 
-                      err.name === 'AbortError' ? 'DOCUMENT_DOWNLOAD_TIMEOUT' : 'DOCUMENT_DOWNLOAD_NETWORK_ERROR';
-    
-    addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_DOWNLOAD_FAILED`, 'error', 'Downloader', 'Failed', { jobId, error: err.message, errorType });
-    return { success: false, error: errorType };
-  }
-}
-
-interface PrintExecutionOptions {
-  jobId: string;
-  targetPrinterName: string;
-  readyPdfPath: string;
-  localFilePath: string;
-  mimeType: string;
-  copies: number;
-  requiresColor: boolean;
-  duplex: boolean;
-}
-
-async function executePrintHandoff(options: PrintExecutionOptions): Promise<{ method: string; details?: any }> {
-  const { jobId, targetPrinterName, readyPdfPath, localFilePath, mimeType, copies, requiresColor, duplex } = options;
-
-  // Track 1: On Windows, for native PDF documents, attempt PowerShell PrintTo verb first
-  if (process.platform === 'win32') {
-    addLog(`[TRACE_CLIENT_PRINT] ATTEMPT_WINDOWS_DIRECT_PRINT`, 'info', 'PrintSpooler', 'In Progress', { jobId, printer: targetPrinterName, pdfPath: readyPdfPath });
-    try {
-      const safePdfPath = readyPdfPath.replace(/"/g, '`"');
-      const safePrinter = targetPrinterName.replace(/"/g, '`"');
-      
-      const psCommand = `Start-Process -FilePath "${safePdfPath}" -Verb PrintTo -ArgumentList "${safePrinter}" -WindowStyle Hidden -PassThru | Wait-Process -Timeout 15`;
-      
-      const directPrintSuccess = await new Promise<boolean>((resolve) => {
-        const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCommand]);
-        let errOut = '';
-        child.stderr?.on('data', (d) => { errOut += d.toString(); });
-        
-        const timer = setTimeout(() => {
-          try { child.kill(); } catch (_) {}
-          resolve(false);
-        }, 18000);
-
-        child.on('close', (code) => {
-          clearTimeout(timer);
-          if (code === 0) {
-            resolve(true);
-          } else {
-            addLog(`[TRACE_CLIENT_PRINT] WINDOWS_DIRECT_PRINT_NONZERO`, 'warning', 'PrintSpooler', 'Warning', { code, error: errOut });
-            resolve(false);
-          }
-        });
-        child.on('error', () => {
-          clearTimeout(timer);
-          resolve(false);
-        });
+    if (!printerSystemName) {
+      journal.upsert(entry.jobId, {
+        phase: 'NEEDS_RECONCILIATION',
+        errorCode: 'PRINTER_NOT_FOUND_ON_RECOVERY',
+        errorMessage: 'Target printer missing after restart; verify physical output before reprinting.',
       });
+      updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true }));
+      await recordCloudEvent(entry.jobId, 'RECONCILIATION_REQUIRED', 'Target printer missing after connector restart.');
+      continue;
+    }
 
-      if (directPrintSuccess) {
-        addLog(`[TRACE_CLIENT_PRINT] WINDOWS_DIRECT_PRINT_ACCEPTED`, 'success', 'PrintSpooler', 'Success', { jobId, printer: targetPrinterName });
-        return { method: 'windows-direct' };
-      }
-    } catch (e: any) {
-      addLog(`[TRACE_CLIENT_PRINT] WINDOWS_DIRECT_PRINT_EXCEPTION`, 'warning', 'PrintSpooler', 'Fallback', { error: e.message });
+    const queryResult = await queryWindowsPrintJobs(printerSystemName);
+    if (!queryResult.ok) {
+      journal.upsert(entry.jobId, {
+        phase: 'NEEDS_RECONCILIATION',
+        errorCode: 'SPOOLER_QUERY_FAILED_ON_RECOVERY',
+        errorMessage: `Spooler query failed on restart (${queryResult.error || 'unknown'}). Outcome ambiguous.`,
+      });
+      updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true }));
+      await recordCloudEvent(entry.jobId, 'RECONCILIATION_REQUIRED', 'Windows Spooler unavailable after restart; manual check required.');
+      continue;
+    }
+
+    const tokens = entry.files
+      .map((f) => f.spoolerDocumentToken)
+      .filter((t): t is string => Boolean(t));
+    const fallbackToken = `FLUXA_JOB_${sanitizeFileSegment(entry.jobId, 'job')}`;
+    const matchedJob = queryResult.jobs.find(
+      (sj) =>
+        (entry.spoolerJobId && String(sj.id) === entry.spoolerJobId) ||
+        tokens.some((tok) => matchesSpoolerDocumentName(sj.documentName, tok)) ||
+        matchesSpoolerDocumentName(sj.documentName, fallbackToken)
+    );
+
+    if (matchedJob) {
+      addLog(`Job ${entry.jobId} active in spooler (#${matchedJob.id}); resuming monitor without reprinting.`, 'info', 'Recovery');
+      const tokenToWatch = tokens[0] || fallbackToken;
+      void monitorPrintJob({
+        jobId: entry.jobId,
+        printerName: printerSystemName,
+        documentToken: tokenToWatch,
+        alreadySeen: true,
+        knownSpoolerJobId: matchedJob.id,
+        onStatusUpdate: async (st, details) => {
+          handleMonitorUpdate(entry.jobId, st, details);
+          if (st === 'COMPLETED') {
+            journal.upsert(entry.jobId, { phase: 'COMPLETED' });
+            updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Completed', needsReconciliation: false }));
+            await updateCloudStatus(entry.jobId, 'COMPLETED', {
+              printAttemptId: entry.printAttemptId,
+              spoolerJobId: String(details?.spoolerJobId ?? matchedJob.id),
+              completionConfidence: 'VERIFIED_HARDWARE',
+              idempotencyKey: `${entry.printAttemptId || entry.jobId}:COMPLETED`,
+              notes: 'Confirmed departed Windows Print Spooler without error after connector restart.',
+            });
+            await cleanupJobTempDir(getTempRoot(), entry.jobId);
+          } else if (st === 'FAILED') {
+            journal.upsert(entry.jobId, {
+              phase: 'FAILED',
+              errorCode: details?.errorCode || 'SPOOLER_FAILED',
+              errorMessage: details?.message,
+            });
+            updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Failed', errorCode: details?.errorCode, errorMessage: details?.message }));
+            await updateCloudStatus(entry.jobId, 'FAILED', {
+              printAttemptId: entry.printAttemptId,
+              spoolerJobId: String(details?.spoolerJobId ?? matchedJob.id),
+              errorStage: 'MONITOR',
+              errorCode: details?.errorCode,
+              idempotencyKey: `${entry.printAttemptId || entry.jobId}:FAILED:${details?.errorCode || 'SPOOLER_FAILED'}`,
+              notes: details?.message,
+            });
+            await cleanupJobTempDir(getTempRoot(), entry.jobId);
+          } else if (st === 'NEEDS_RECONCILIATION' || st === 'TIMEOUT') {
+            journal.upsert(entry.jobId, {
+              phase: 'NEEDS_RECONCILIATION',
+              errorCode: details?.errorCode,
+              errorMessage: details?.message,
+            });
+            updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true, errorMessage: details?.message }));
+            await recordCloudEvent(entry.jobId, 'RECONCILIATION_REQUIRED', details?.message || 'Ambiguous spooler outcome on restart.');
+          }
+        },
+      });
+    } else {
+      // Ambiguous: do NOT falsely mark COMPLETED and do NOT auto-reprint!
+      addLog(`Job ${entry.jobId} not found in spooler after restart. Flagging NEEDS_RECONCILIATION (no duplicate reprint).`, 'warn', 'Recovery', 'Ambiguous');
+      journal.upsert(entry.jobId, {
+        phase: 'NEEDS_RECONCILIATION',
+        errorCode: 'MISSING_AFTER_RESTART',
+        errorMessage: 'Job already entered submission before restart and is no longer in spooler. Verify physical output manually.',
+      });
+      updateLocalJob(entry.jobId, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true }));
+      await recordCloudEvent(
+        entry.jobId,
+        'RECONCILIATION_REQUIRED',
+        'Job was in flight before connector restart and is no longer in Windows Spooler. Verify physical output before any manual reprint.'
+      );
     }
   }
+}
 
-  // Track 2: High-Fidelity Electron Rendered HTML Print
-  addLog(`[TRACE_CLIENT_PRINT] ATTEMPT_ELECTRON_RENDERED_PRINT`, 'info', 'PrintSpooler', 'In Progress', { jobId, printer: targetPrinterName, mimeType });
-  
-  let printHtmlContent = '';
-  
-  if (mimeType.startsWith('image/') && fs.existsSync(localFilePath)) {
-    const imgBuffer = await fsPromises.readFile(localFilePath);
-    const imgBase64 = imgBuffer.toString('base64');
-    const effectiveMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
-    
-    printHtmlContent = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>FLUXA_JOB_${jobId}</title>
-<style>
-  @page {
-    size: auto;
-    margin: 0;
-  }
-  *, *::before, *::after {
-    box-sizing: border-box;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    background: #ffffff;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-  .print-page {
-    width: 100vw;
-    height: 100vh;
-    page-break-after: always;
-    page-break-inside: avoid;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-  }
-  .print-page img {
-    max-width: 100%;
-    max-height: 100%;
-    object-fit: contain;
-  }
-</style>
-</head>
-<body>
-  <div class="print-page">
-    <img id="print-img" src="data:${effectiveMime};base64,${imgBase64}" />
-  </div>
-</body>
-</html>`;
-  } else {
-    // For PDF files when rendered in Electron:
-    const pdfBuffer = await fsPromises.readFile(readyPdfPath);
-    const pdfBase64 = pdfBuffer.toString('base64');
-    
-    printHtmlContent = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>FLUXA_JOB_${jobId}</title>
-<style>
-  @page {
-    size: auto;
-    margin: 0;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    background: #ffffff;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-  embed, object, iframe {
-    width: 100vw;
-    height: 100vh;
-    border: none;
-  }
-</style>
-</head>
-<body>
-  <embed width="100%" height="100%" src="data:application/pdf;base64,${pdfBase64}" type="application/pdf">
-</body>
-</html>`;
-  }
+async function claimJobOnCloud(
+  jobId: string,
+  printerId?: string
+): Promise<{ ok: boolean; status?: number; job?: any; error?: string }> {
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
+  const connectorId = getStoreValue('connectorId');
+  if (!token || !connectorId) return { ok: false, error: 'Connector not paired.' };
 
-  const spoolDir = path.dirname(readyPdfPath);
-  const renderHtmlPath = path.join(spoolDir, `FLUXA_JOB_${jobId}-render.html`);
-  await fsPromises.writeFile(renderHtmlPath, printHtmlContent, 'utf-8');
-
-  let printWin: BrowserWindow | null = new BrowserWindow({
-    show: false,
-    webPreferences: {
-      webSecurity: false,
-      allowRunningInsecureContent: true
-    }
+  const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/claim`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': token,
+      'x-connector-id': connectorId,
+    },
+    body: JSON.stringify({
+      connectorId,
+      ...(printerId ? { printerId } : {}),
+    }),
   });
 
-  try {
-    const readyPromise = new Promise<void>((resolve, reject) => {
-      const loadTimeout = setTimeout(() => {
-        reject(new Error('DOCUMENT_RENDER_TIMEOUT'));
-      }, 25000);
-
-      printWin!.webContents.once('did-finish-load', async () => {
-        clearTimeout(loadTimeout);
-        try {
-          // Wait for any embedded image to fully decode before printing
-          await printWin!.webContents.executeJavaScript(`
-            new Promise((res) => {
-              const img = document.getElementById('print-img');
-              if (!img) return res();
-              if (img.complete && img.naturalWidth > 0) return res();
-              img.onload = () => res();
-              img.onerror = () => res();
-            })
-          `).catch(() => {});
-        } catch (_) {}
-        setTimeout(resolve, 800); // 800ms buffer for raster layout
-      });
-
-      printWin!.webContents.on('did-fail-load', (e, code, desc) => {
-        clearTimeout(loadTimeout);
-        reject(new Error(`DOCUMENT_LOAD_FAILED: ${desc} (${code})`));
-      });
-    });
-
-    await printWin.loadFile(renderHtmlPath);
-    await readyPromise;
-
-    addLog(`[TRACE_CLIENT_PRINT] RENDER_READY: Submitting to webContents.print`, 'info', 'PrintSpooler', 'OK', { jobId, printer: targetPrinterName });
-
-    await new Promise<void>((resolve, reject) => {
-      const submissionTimeout = setTimeout(() => {
-        reject(new Error('PRINT_SUBMISSION_TIMEOUT'));
-      }, 20000);
-
-      printWin!.webContents.print({
-        silent: true,
-        deviceName: targetPrinterName,
-        copies: copies || 1,
-        color: requiresColor,
-        duplexMode: duplex ? 'longEdge' : 'simplex'
-      }, (success, failureReason) => {
-        clearTimeout(submissionTimeout);
-        if (success) {
-          addLog(`[TRACE_CLIENT_PRINT] PRINT_SUBMISSION_ACCEPTED`, 'success', 'PrintSpooler', 'Success', { jobId, windowsPrinterName: targetPrinterName });
-          resolve();
-        } else {
-          addLog(`[TRACE_CLIENT_PRINT] PRINT_SUBMISSION_FAILED`, 'error', 'PrintSpooler', 'Failed', { jobId, reason: failureReason });
-          reject(new Error(failureReason || 'Print submission failed'));
-        }
-      });
-    });
-
-    return { method: 'electron-html' };
-  } finally {
-    if (printWin) {
-      try { printWin.close(); } catch (_) {}
-      printWin = null;
-    }
-    // Clean up temporary render HTML
-    await fsPromises.unlink(renderHtmlPath).catch(() => {});
+  const body = (await response.json().catch(() => ({}))) as any;
+  if (!response.ok) {
+    return { ok: false, status: response.status, error: body.error || response.statusText };
   }
+  return { ok: true, status: response.status, job: body.job };
 }
 
-async function submitLocalJob(job: any) {
-  const jobs = getStoreValue('jobs') as Job[];
-  const printers = getStoreValue('printers') as Printer[];
-  const analytics = getStoreValue('analytics') as any;
+async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<void> {
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
+  const connectorId = getStoreValue('connectorId');
+  const tempRoot = getTempRoot();
+  const jobTempDir = getJobTempDir(tempRoot, job.id);
 
-  job.id = job.id || myCrypto.randomUUID();
-  job.status = job.status || 'Queued';
-  job.timestamp = new Date().toISOString();
-  
-  // Add immediately to prevent duplicate fetches
-  const existingIndex = jobs.findIndex(j => j.id === job.id);
-  if (existingIndex >= 0) return; // already in queue!
-  jobs.push(job);
-  setStoreValue('jobs', jobs);
-  
-  if (mainWindow) {
-    syncRendererState();
-  }
+  let leaseRenewalTimer: NodeJS.Timeout | null = null;
+  const startLeaseRenewal = () => {
+    leaseRenewalTimer = setInterval(() => {
+      void claimJobOnCloud(job.id, targetPrinter.id).catch(() => undefined);
+    }, 3 * 60 * 1000);
+  };
+  const stopLeaseRenewal = () => {
+    if (leaseRenewalTimer) {
+      clearInterval(leaseRenewalTimer);
+      leaseRenewalTimer = null;
+    }
+  };
 
-  let targetPrinter: Printer | null = null;
-  const currentPrinters = getPrinters();
-  
-  if (job.overridePrinterId) {
-    targetPrinter = currentPrinters.find(p => 
-      p.id === job.overridePrinterId || 
-      p.macAddress === job.overridePrinterId ||
-      p.name === job.overridePrinterId ||
-      (job.printer && (p.id === job.printer.id || p.macAddress === job.printer.macAddress || p.name === job.printer.name))
-    ) || null;
-  } else {
-    const matchingPrinters = currentPrinters
-      .filter(p => p.enabled && (job.requiresColor ? p.supportsColor : true) && p.supportedSizes.includes(job.paperSize))
-      .sort((a, b) => b.priority - a.priority);
-    targetPrinter = matchingPrinters.find(p => p.status === 'ONLINE') || matchingPrinters[0] || null;
-  }
-
-  if (targetPrinter) {
-    job.printerId = targetPrinter.id;
-    
-    // Hardening: If cloud already says PRINTING or PRINT_SUBMITTED, don't re-submit
-    // unless it's in the spooler and we're just resuming monitoring.
-    const isAlreadyInFlight = ['PRINTING', 'PRINT_SUBMITTED'].includes(job.status);
-    
-    job.status = isAlreadyInFlight ? 'Printing' : 'Claiming';
-    setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-    syncRendererState();
-
-    try {
-      // Step 0: Atomic Claim on Cloud
-      const token = getStoreValue('workspaceToken') as string;
-      const backendUrl = (getStoreValue('backendUrl') as string) || 'https://fluxa8.vercel.app';
-      const connectorId = getStoreValue('connectorId') as string;
-
-      if (!isAlreadyInFlight) {
-        addLog(`[TRACE_CLIENT_PRINT] ATTEMPT_CLAIM: Atomic claim for job ${job.id}`, 'info', 'Cloud', 'In Progress');
-        const claimBody: any = { connectorId };
-        if (targetPrinter?.id) claimBody.printerId = targetPrinter.id;
-        const claimResponse = await fetch(`${backendUrl}/api/v1/connector/jobs/${job.id}/claim`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-          body: JSON.stringify(claimBody)
-        });
-
-        if (!claimResponse.ok) {
-          if (claimResponse.status === 409) {
-            addLog(`[TRACE_CLIENT_PRINT] CLAIM_REJECTED: Job ${job.id} already claimed by another connector.`, 'warning', 'Cloud', 'Conflict');
-            setStoreValue('jobs', getJobs().filter(j => j.id !== job.id));
-            return;
-          }
-          if (claimResponse.status === 422) {
-            addLog(`[TRACE_CLIENT_PRINT] CLAIM_WAITING: No online printer ready on connector ${connectorId}. Job ${job.id} placed in waiting state.`, 'warning', 'Cloud', 'Waiting');
-            job.status = 'Waiting for Printer';
-            setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-            syncRendererState();
-            return;
-          }
-          throw new Error(`Cloud claim failed: ${claimResponse.statusText}`);
-        }
-        addLog(`[TRACE_CLIENT_PRINT] CLAIM_ACCEPTED: Lease acquired for job ${job.id}`, 'success', 'Cloud', 'OK');
-      }
-
-      // Check spooler again before download/submission
-      const activeJobs = await getWindowsPrintJobs(targetPrinter.name);
-      if (activeJobs.some(j => j.documentName.includes(`FLUXA_JOB_${job.id}`))) {
-        addLog(`[TRACE_CLIENT_PRINT] SPOOLER_CHECK: Job ${job.id} found in queue. Resuming monitor.`, 'info', 'PrintSpooler', 'OK');
-        job.status = 'Printing';
-        setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-        updateCloudStatus(job.id, 'PRINTING', 'Resumed monitoring existing spooler job.');
-        await monitorPrintJob(job.id, targetPrinter.name, (status, details) => {
-           handleSpoolerUpdate(job.id, status, details);
-        });
+  try {
+    // 1. Atomic claim (lease acquisition)
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Claiming', printerId: targetPrinter.id, printerSystemName: targetPrinter.systemName }));
+    const claimRes = await claimJobOnCloud(job.id, targetPrinter.id);
+    if (!claimRes.ok) {
+      if (claimRes.status === 409) {
+        addLog(`Claim conflict (409) for job ${job.id}; another connector owns it.`, 'warn', 'Cloud', 'Conflict');
+        setStoreValue('jobs', getJobs().filter((j) => j.id !== job.id));
+        syncRendererState();
         return;
       }
-
-      if (isAlreadyInFlight) {
-        addLog(`[TRACE_CLIENT_PRINT] RECOVERY_ABORTED: Job ${job.id} is marked as ${job.status} on cloud but not found in local spooler. Potential duplicate print prevented.`, 'warning', 'Recovery', 'Rejected');
+      if (claimRes.status === 422) {
+        updateLocalJob(job.id, (j) => ({ ...j, status: 'Waiting for Printer', errorMessage: claimRes.error }));
         return;
       }
+      throw new Error(`CLAIM_FAILED: ${claimRes.error || `HTTP ${claimRes.status}`}`);
+    }
 
-      job.status = 'Downloading';
-      setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-      syncRendererState();
-      
-      if (!job.documentUrl) {
-        addLog(`[TRACE_CLIENT_PRINT] DOCUMENT_URL_MISSING`, 'error', 'PrintSpooler', 'Failed', { jobId: job.id });
-        throw new Error('DOCUMENT_URL_MISSING');
+    journal.upsert(job.id, {
+      phase: 'CLAIMED',
+      targetPrinterId: targetPrinter.id,
+      targetSystemName: targetPrinter.systemName,
+      printAttemptId: claimRes.job?.currentPrintAttemptId || undefined,
+    });
+    startLeaseRenewal();
+    await updateCloudStatus(job.id, 'CLAIMED', {
+      notes: `Claimed by Windows Connector ${connectorId}.`,
+      idempotencyKey: `${job.id}:CLAIMED:${connectorId}`,
+    });
+
+    const freshFiles = claimRes.job ? extractJobFiles(claimRes.job) : job.files || [];
+    const filesToProcess = freshFiles.length > 0 ? freshFiles : extractJobFiles(job);
+    if (filesToProcess.length === 0) {
+      throw new Error('JOB_FILES_MISSING: No downloadable files provided by backend.');
+    }
+
+    // Re-check target Windows printer status cleanly right before downloading/printing
+    const currentSysPrinters = await discoverSystemPrinters(mainWindow);
+    const liveSysPrinter = currentSysPrinters.find((sp) => sp.name === targetPrinter.systemName);
+    if (liveSysPrinter) {
+      const liveStatus = mapWindowsPrinterStatus(liveSysPrinter.rawStatus ?? liveSysPrinter.status);
+      if (liveStatus === 'OFFLINE' || liveStatus === 'PAUSED' || liveStatus === 'ERROR') {
+        updateLocalJob(job.id, (j) => ({
+          ...j,
+          status: 'Waiting for Printer',
+          errorCode: `PRINTER_${liveStatus}`,
+          errorMessage: `Windows printer "${targetPrinter.systemName}" is currently ${liveStatus}.`,
+        }));
+        addLog(`Deferring job ${job.id}: printer "${targetPrinter.systemName}" is ${liveStatus}.`, 'warn', 'PrintSpooler', 'Waiting');
+        return;
       }
+    } else if (currentSysPrinters.length > 0) {
+      throw new Error(`PRINTER_NOT_FOUND: Windows printer "${targetPrinter.systemName}" is not installed.`);
+    }
 
-      const spoolDir = path.join(app.getPath('userData'), 'spool');
-      const safeJobId = job.id.replace(/[^a-zA-Z0-9-]/g, '');
-      const fileExtension = job.mimeType === 'image/png' ? 'png'
-        : job.mimeType === 'image/jpeg' || job.mimeType === 'image/jpg' ? 'jpg'
-        : job.mimeType === 'image/webp' ? 'webp'
-        : 'pdf';
-      const localFilePath = path.join(spoolDir, `${safeJobId}.${fileExtension}`);
+    await updateCloudStatus(job.id, 'PROCESSING', {
+      notes: `Claimed by Windows Connector ${connectorId}. Downloading ${filesToProcess.length} file(s).`,
+    });
 
-      // Phase 4: Real HTTP Download
-      const dlResult = await downloadFile(job.documentUrl, localFilePath, job.id, job.expectedSize, job.checksumSha256);
+    // 2. Download, SHA-256 verify, binary signature verify, and normalize EVERY file sequentially
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Downloading', files: filesToProcess }));
+    journal.upsert(job.id, { phase: 'DOWNLOADING' });
+
+    const journalFiles: JournalFileEntry[] = [];
+    const tempFiles: string[] = [];
+    let totalPages = 0;
+
+    for (const file of filesToProcess) {
+      if (!file.url) {
+        throw new Error(`DOCUMENT_URL_MISSING: File #${file.fileIndex + 1} (${file.fileName}) has no download URL.`);
+      }
+      const ext = extensionForMime(file.mimeType);
+      const safeJob = sanitizeFileSegment(job.id, 'job');
+      const safeFile = sanitizeFileSegment(file.id, `f${file.fileIndex}`);
+      const rawPath = path.join(jobTempDir, `${safeJob}_F${file.fileIndex}_${safeFile}.${ext}`);
+
+      const dlResult = await downloadAndVerifyFile({
+        url: file.url,
+        destPath: rawPath,
+        jobId: job.id,
+        backendUrl,
+        apiKey: token,
+        connectorId,
+        expectedSize: file.fileSize,
+        expectedSha256: file.checksumSha256,
+        onLog: (msg, type, details) => addLog(msg, type, 'Downloader', type === 'error' ? 'Failed' : 'OK', details),
+      });
       if (!dlResult.success) {
         throw new Error(dlResult.error || 'DOCUMENT_DOWNLOAD_FAILED');
       }
+      tempFiles.push(rawPath);
 
-      // Phase 4: Binary Verification
-      addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_FILE_VALIDATION_STARTED`, 'info', 'Downloader', 'In Progress', { jobId: job.id });
-      const verifyResult = await verifyBinarySignature(localFilePath, job.mimeType || 'application/pdf');
-      if (!verifyResult.success) {
-        addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_FILE_VALIDATION_FAILED`, 'error', 'Downloader', 'Failed', { jobId: job.id, reason: verifyResult.reason });
-        throw new Error('DOCUMENT_VALIDATION_FAILED');
+      const sig = await verifyBinarySignature(rawPath, file.mimeType);
+      if (!sig.success) {
+        throw new Error(`DOCUMENT_VALIDATION_FAILED: ${sig.reason || 'invalid signature'}`);
       }
-      addLog(`[TRACE_CLIENT_DOWNLOAD] CONNECTOR_FILE_VALIDATION_COMPLETED`, 'success', 'Downloader', 'Success', { jobId: job.id });
 
-      // Phase 5: Normalization
-      addLog(`[TRACE_CLIENT_PRINT] DOCUMENT_NORMALIZATION_STARTED`, 'info', 'Normalizer', 'In Progress', { jobId: job.id, mimeType: job.mimeType });
-      const normResult = await normalizeDocument(localFilePath, job.id, 'default', job.mimeType || 'application/pdf', spoolDir);
-      
-      if (!normResult.success) {
-        addLog(`[TRACE_CLIENT_PRINT] DOCUMENT_NORMALIZATION_FAILED`, 'error', 'Normalizer', 'Failed', { 
-          jobId: job.id, 
-          errorCode: normResult.errorCode,
-          errorDetails: normResult.errorDetails 
-        });
-        throw new Error(normResult.errorCode || 'NORMALIZATION_FAILED');
+      const norm = await normalizeDocument(rawPath, job.id, file.id, file.mimeType, jobTempDir, {
+        paperSize: job.paperSize,
+        orientation: job.orientation || 'PORTRAIT',
+        fileIndex: file.fileIndex,
+      });
+      if (!norm.success || !norm.outputPath) {
+        throw new Error(norm.errorCode || 'NORMALIZATION_FAILED');
       }
-      
-      const readyPdfPath = normResult.outputPath!;
-      job.pages = normResult.pageCount; // Update authoritative page count
-      addLog(`[TRACE_CLIENT_PRINT] PDF_READY_FOR_PRINT`, 'success', 'Normalizer', 'Success', { 
-        jobId: job.id, 
-        pageCount: normResult.pageCount,
-        outputPath: readyPdfPath
+      tempFiles.push(norm.outputPath);
+      totalPages += norm.pageCount || 1;
+
+      const docToken = `FLUXA_JOB_${safeJob}_F${file.fileIndex + 1}`;
+      journalFiles.push({
+        fileId: file.id,
+        fileIndex: file.fileIndex,
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        expectedSha256: file.checksumSha256,
+        calculatedSha256: dlResult.sha256,
+        rawPath,
+        readyPdfPath: norm.outputPath,
+        spoolerDocumentToken: docToken,
+        phase: 'NORMALIZED',
+        pages: norm.pageCount || 1,
       });
-      addLog(`[TRACE_CLIENT_PRINT] DOCUMENT_NORMALIZATION_COMPLETED`, 'success', 'Normalizer', 'Success', { 
-        jobId: job.id, 
-        pageCount: normResult.pageCount
-      });
-
-      job.status = 'Printing';
-      setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-      syncRendererState();
-      addLog(`[TRACE_CLIENT_PRINT] PRINT_PREPARATION_STARTED`, 'info', 'PrintSpooler', 'In Progress', { jobId: job.id });
-      addLog(`[TRACE_CLIENT_PRINT] PRINTER_RESOLUTION_STARTED`, 'info', 'PrintSpooler', 'In Progress', { jobId: job.id, targetPrinterId: targetPrinter.id });
-      
-      // Verify physical Windows printer exists
-      let systemPrinters: any[] = [];
-      try {
-        if (mainWindow) {
-          systemPrinters = await mainWindow.webContents.getPrintersAsync();
-        }
-      } catch (e) {
-        addLog(`[TRACE_CLIENT_PRINT] PRINTER_QUERY_FAILED`, 'warning', 'PrintSpooler', 'Warning', { jobId: job.id });
-      }
-      
-      let effectivePrinterName = targetPrinter.name;
-      if (systemPrinters.length > 0) {
-        const winPrinter = systemPrinters.find(p => p.name === targetPrinter!.name);
-        if (!winPrinter) {
-          addLog(`[TRACE_CLIENT_PRINT] PRINTER_NOT_FOUND`, 'error', 'PrintSpooler', 'Failed', { jobId: job.id, windowsPrinterName: targetPrinter.name });
-          throw new Error(`PRINTER_NOT_FOUND: Device "${targetPrinter.name}" is not installed or available on this system.`);
-        }
-        effectivePrinterName = winPrinter.name;
-      }
-      addLog(`[TRACE_CLIENT_PRINT] PRINTER_RESOLUTION_COMPLETED`, 'success', 'PrintSpooler', 'OK', { jobId: job.id, windowsPrinterName: effectivePrinterName });
-
-      // Phase 6: Execute Real Print Handoff
-      await executePrintHandoff({
-        jobId: job.id,
-        targetPrinterName: effectivePrinterName,
-        readyPdfPath,
-        localFilePath,
-        mimeType: job.mimeType || 'application/pdf',
-        copies: job.copies || 1,
-        requiresColor: Boolean(job.requiresColor),
-        duplex: Boolean(job.duplex ?? true)
-      });
-
-      job.status = 'Printing'; 
-
-      // Phase 7: Spooler Monitoring
-      addLog(`[TRACE_CLIENT_PRINT] SPOOLER_MONITOR_STARTED`, 'info', 'SpoolerMonitor', 'In Progress', { jobId: job.id });
-      updateCloudStatus(job.id, 'PRINTING', 'Submitted to Windows Print Spooler.');
-
-      await monitorPrintJob(job.id, effectivePrinterName, (status, details) => {
-        handleSpoolerUpdate(job.id, status, details);
-      });
-
-    } catch (e: any) {
-       job.status = 'Failed';
-       addLog(`Job ${job.id} failed to print on ${targetPrinter?.name || 'the selected printer'}: ${e.message}`, 'error', 'PrintSpooler', 'Failed');
-       
-       const token = getStoreValue('workspaceToken') as string;
-       const backendUrl = (getStoreValue('backendUrl') as string) || 'https://fluxa8.vercel.app';
-       if (token) {
-         fetch(`${backendUrl}/api/v1/connector/jobs/${job.id}/status`, {
-           method: 'POST',
-           headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-           body: JSON.stringify({ status: 'FAILED', connectorId: getStoreValue('connectorId'), notes: e.message, errorCode: e.message })
-         }).catch(e => console.error("Cloud status update failed:", e));
-       }
     }
-  } else {
-    job.status = 'Failed';
-    addLog(`Job ${job.id} failed: No matching printer found for override printer ID "${job.overridePrinterId}".`, 'error', 'Routing', 'Failed');
-  }
 
-  setStoreValue('jobs', getJobs().map(j => j.id === job.id ? job : j));
-  syncRendererState();
+    journal.upsert(job.id, { phase: 'VERIFIED', files: journalFiles, tempFiles });
+    await recordCloudEvent(job.id, 'DOWNLOADED', `Downloaded ${journalFiles.length} file(s) to secure temp storage.`, {
+      idempotencyKey: `${job.id}:DOWNLOADED:${journalFiles.length}`,
+    });
+    await recordCloudEvent(job.id, 'VERIFIED', `SHA-256 and binary signatures verified for ${journalFiles.length} file(s).`, {
+      idempotencyKey: `${job.id}:VERIFIED:${journalFiles.length}`,
+    });
+
+    // 3. Guard against duplicate already sitting in Windows spooler
+    const preCheck = await queryWindowsPrintJobs(targetPrinter.systemName);
+    if (preCheck.ok) {
+      const alreadyQueued = preCheck.jobs.find((sj) =>
+        journalFiles.some((jf) => jf.spoolerDocumentToken && matchesSpoolerDocumentName(sj.documentName, jf.spoolerDocumentToken))
+      );
+      if (alreadyQueued) {
+        addLog(`Job ${job.id} already queued in Windows Spooler (#${alreadyQueued.id}); aborting duplicate submission.`, 'warn', 'PrintSpooler', 'Warning');
+        journal.upsert(job.id, { phase: 'PRINTING', spoolerJobId: String(alreadyQueued.id) });
+        return;
+      }
+    }
+
+    // 4. Persist SUBMITTING in local crash journal BEFORE touching the printer!
+    const printAttemptId =
+      journal.get(job.id)?.printAttemptId ||
+      claimRes.job?.currentPrintAttemptId ||
+      `att_${crypto.randomUUID()}`;
+    journal.markSubmitting(job.id, printAttemptId, targetPrinter.id, targetPrinter.systemName, journalFiles);
+    await recordCloudEvent(job.id, 'SPOOLED', `Prepared ${journalFiles.length} file(s) (${totalPages} page(s)) for ${targetPrinter.systemName}.`, {
+      idempotencyKey: `${printAttemptId}:SPOOLED:${journalFiles.length}`,
+      printAttemptId,
+      printerSystemName: targetPrinter.systemName,
+    });
+
+    updateLocalJob(job.id, (j) => ({
+      ...j,
+      status: 'Submitting',
+      pages: totalPages,
+      printAttemptId,
+    }));
+
+    // 5. Submit & monitor every file sequentially via Windows Print Spooler
+    let lastSpoolerJobId: string | undefined;
+    for (let i = 0; i < journalFiles.length; i++) {
+      const jf = journalFiles[i];
+      const docToken = jf.spoolerDocumentToken!;
+
+      let handoffMethod = '';
+      try {
+        const handoff = await executeWindowsSilentPrint(
+          {
+            jobId: job.id,
+            documentToken: docToken,
+            targetPrinterSystemName: targetPrinter.systemName,
+            readyPdfPath: jf.readyPdfPath!,
+            localFilePath: jf.rawPath!,
+            mimeType: jf.mimeType,
+            copies: job.copies || 1,
+            requiresColor: Boolean(job.requiresColor),
+            duplex: Boolean(job.duplex ?? false),
+            paperSize: job.paperSize,
+            orientation: job.orientation || 'PORTRAIT',
+            pageRange: job.pageRange,
+            tempDir: jobTempDir,
+          },
+          app.getAppPath(),
+          (msg, type, details) => addLog(msg, type, 'PrintSpooler', type === 'error' ? 'Failed' : 'OK', details)
+        );
+        handoffMethod = handoff.method;
+      } catch (submitErr: any) {
+        if (i === 0) {
+          throw submitErr; // Zero files entered spooler; safe terminal failure
+        }
+        const msg = `Partial multi-file submission (${i}/${journalFiles.length} completed) failed on file #${i + 1}: ${submitErr?.message || submitErr}`;
+        journal.upsert(job.id, { phase: 'NEEDS_RECONCILIATION', errorCode: 'PARTIAL_SUBMISSION', errorMessage: msg });
+        updateLocalJob(job.id, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true, errorMessage: msg }));
+        await recordCloudEvent(job.id, 'RECONCILIATION_REQUIRED', msg, {
+          idempotencyKey: `${printAttemptId}:RECONCILIATION_REQUIRED:F${i + 1}`,
+          printAttemptId,
+          errorStage: 'SUBMIT',
+          completionConfidence: 'AMBIGUOUS_AFTER_SUBMIT',
+        });
+        return;
+      }
+
+      jf.phase = 'SUBMITTED';
+      journal.upsert(job.id, { phase: 'SUBMITTED', files: journalFiles });
+
+      await updateCloudStatus(job.id, 'PRINT_SUBMITTED', {
+        printAttemptId,
+        completionConfidence: 'UNCONFIRMED_TRANSPORT',
+        idempotencyKey: `${printAttemptId}:PRINT_SUBMITTED:F${i + 1}`,
+        notes: `File ${i + 1}/${journalFiles.length} accepted for Windows Print Spooler via ${handoffMethod} (awaiting queue departure).`,
+      });
+
+      let sentPrintingTransition = false;
+      let lastDetails: SpoolerStatusDetails | undefined;
+      const monitorOutcome = await monitorPrintJob({
+        jobId: job.id,
+        printerName: targetPrinter.systemName,
+        documentToken: docToken,
+        onStatusUpdate: (st, details) => {
+          lastDetails = details;
+          handleMonitorUpdate(job.id, st, details);
+          if (details?.spoolerJobId != null) {
+            jf.spoolerJobId = String(details.spoolerJobId);
+            lastSpoolerJobId = String(details.spoolerJobId);
+          }
+          if (st === 'PRINTING' && !sentPrintingTransition) {
+            sentPrintingTransition = true;
+            void updateCloudStatus(job.id, 'PRINTING', {
+              printAttemptId,
+              spoolerJobId: lastSpoolerJobId,
+              notes: `File ${i + 1}/${journalFiles.length} actively printing in Windows Spooler.`,
+            });
+          }
+        },
+      });
+
+      if (monitorOutcome === 'COMPLETED') {
+        jf.phase = 'COMPLETED';
+        journal.upsert(job.id, { files: journalFiles, spoolerJobId: lastSpoolerJobId });
+        continue;
+      }
+
+      if (monitorOutcome === 'FAILED') {
+        const errorCode = lastDetails?.errorCode || 'SPOOLER_FAILED';
+        const failureMsg = lastDetails?.message || `File ${i + 1}/${journalFiles.length} failed in Windows Spooler.`;
+        if (i > 0) {
+          journal.upsert(job.id, { phase: 'NEEDS_RECONCILIATION', errorCode: 'PARTIAL_PRINT_FAILURE', errorMessage: failureMsg });
+          updateLocalJob(job.id, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true, errorCode: 'PARTIAL_PRINT_FAILURE', errorMessage: failureMsg }));
+          await recordCloudEvent(job.id, 'RECONCILIATION_REQUIRED', failureMsg, {
+            idempotencyKey: `${printAttemptId}:RECONCILIATION_REQUIRED:F${i + 1}`,
+            printAttemptId,
+            spoolerJobId: lastSpoolerJobId,
+            errorStage: 'MONITOR',
+            errorCode: 'PARTIAL_PRINT_FAILURE',
+            completionConfidence: 'AMBIGUOUS_AFTER_SUBMIT',
+          });
+        } else {
+          journal.upsert(job.id, { phase: 'FAILED', errorCode, errorMessage: failureMsg });
+          updateLocalJob(job.id, (j) => ({ ...j, status: 'Failed', errorCode, errorMessage: failureMsg }));
+          await updateCloudStatus(job.id, 'FAILED', {
+            printAttemptId,
+            spoolerJobId: lastSpoolerJobId,
+            errorStage: 'MONITOR',
+            errorCode,
+            idempotencyKey: `${printAttemptId}:FAILED:${errorCode}`,
+            notes: failureMsg,
+          });
+          await cleanupJobTempDir(tempRoot, job.id);
+        }
+        return;
+      }
+
+      // Ambiguous / TIMEOUT / NEEDS_RECONCILIATION: NEVER falsely complete or auto-reprint!
+      journal.upsert(job.id, { phase: 'NEEDS_RECONCILIATION', spoolerJobId: lastSpoolerJobId });
+      updateLocalJob(job.id, (j) => ({
+        ...j,
+        status: 'Needs Reconciliation',
+        needsReconciliation: true,
+        spoolerJobId: lastSpoolerJobId,
+      }));
+      await recordCloudEvent(
+        job.id,
+        'RECONCILIATION_REQUIRED',
+        `Ambiguous Windows Spooler state for file ${i + 1}/${journalFiles.length}. Verify physical printer output before any manual retry.`,
+        {
+          idempotencyKey: `${printAttemptId}:RECONCILIATION_REQUIRED:F${i + 1}`,
+          printAttemptId,
+          spoolerJobId: lastSpoolerJobId,
+          errorStage: 'MONITOR',
+          completionConfidence: 'AMBIGUOUS_AFTER_SUBMIT',
+        }
+      );
+      return;
+    }
+
+    // 6. All files confirmed departed Windows Print Spooler without error!
+    journal.upsert(job.id, { phase: 'COMPLETED', spoolerJobId: lastSpoolerJobId, files: journalFiles });
+    const analytics: Analytics = { ...getAnalytics() };
+    analytics.totalPrints += 1;
+    analytics.revenue += job.revenue || 0;
+    analytics.pages += totalPages;
+    if (job.requiresColor) analytics.color += 1;
+    else analytics.bw += 1;
+    setStoreValue('analytics', analytics);
+
+    updateLocalJob(job.id, (j) => ({
+      ...j,
+      status: 'Completed',
+      pages: totalPages,
+      spoolerJobId: lastSpoolerJobId,
+      needsReconciliation: false,
+    }));
+
+    await updateCloudStatus(job.id, 'COMPLETED', {
+      printAttemptId,
+      spoolerJobId: lastSpoolerJobId,
+      completionConfidence: 'VERIFIED_HARDWARE',
+      idempotencyKey: `${printAttemptId}:COMPLETED`,
+      notes: `All ${journalFiles.length} file(s) (${totalPages} page(s)) confirmed departed Windows Spooler without error.`,
+    });
+
+    await cleanupJobTempDir(tempRoot, job.id);
+  } catch (err: any) {
+    const errMsg = sanitizeLogMessage(err?.message || String(err));
+    const errCode = errMsg.split(':', 1)[0] || 'JOB_FAILED';
+    const errStage = inferCanonicalErrorStage(errCode);
+    const currentPhase = journal.get(job.id)?.phase;
+    const isPostSubmit = currentPhase === 'SUBMITTING' || currentPhase === 'SUBMITTED' || currentPhase === 'PRINTING';
+    if (isPostSubmit) {
+      journal.upsert(job.id, { phase: 'NEEDS_RECONCILIATION', errorCode: 'POST_SUBMIT_EXCEPTION', errorMessage: errMsg });
+      updateLocalJob(job.id, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true, errorMessage: errMsg }));
+      await recordCloudEvent(job.id, 'RECONCILIATION_REQUIRED', errMsg, {
+        errorStage: errStage,
+        completionConfidence: 'AMBIGUOUS_AFTER_SUBMIT',
+      });
+    } else {
+      journal.upsert(job.id, { phase: 'FAILED', errorCode: errCode, errorMessage: errMsg });
+      updateLocalJob(job.id, (j) => ({ ...j, status: 'Failed', errorMessage: errMsg }));
+      await updateCloudStatus(job.id, 'FAILED', {
+        errorStage: errStage,
+        errorCode: errCode,
+        idempotencyKey: `${job.id}:FAILED:${errCode}`,
+        notes: errMsg,
+      });
+      await cleanupJobTempDir(tempRoot, job.id);
+    }
+    addLog(`Job ${job.id} error on ${targetPrinter.name}: ${errMsg}`, 'error', 'PrintSpooler', isPostSubmit ? 'Ambiguous' : 'Failed');
+  } finally {
+    stopLeaseRenewal();
+  }
 }
 
-let consecutiveFailures = 0;
+async function submitLocalJob(rawJob: any) {
+  if (!rawJob || typeof rawJob !== 'object') {
+    throw new Error('Invalid job payload.');
+  }
+  const jobId = String(rawJob.id || crypto.randomUUID());
+
+  if (activeJobIds.has(jobId)) return;
+  if (journal.shouldBlockAutoReprint(jobId)) {
+    addLog(`Blocked duplicate submission for job ${jobId} (journal phase: ${journal.get(jobId)?.phase}).`, 'warn', 'Recovery', 'Blocked');
+    return;
+  }
+
+  const job: Job = {
+    id: jobId,
+    title: String(rawJob.title || 'Cloud Print Job'),
+    status: String(rawJob.status || 'Queued'),
+    timestamp: new Date().toISOString(),
+    overridePrinterId: rawJob.overridePrinterId || rawJob.printerId,
+    requiresColor: Boolean(rawJob.requiresColor ?? rawJob.color ?? false),
+    paperSize: String(rawJob.paperSize || 'A4'),
+    orientation: rawJob.orientation || 'PORTRAIT',
+    pageRange: rawJob.pageRange,
+    revenue: typeof rawJob.revenue === 'number' ? rawJob.revenue : rawJob.estimatedCost || 0,
+    pages: typeof rawJob.pages === 'number' ? rawJob.pages : rawJob.pageCount || 1,
+    copies: Math.max(1, Math.min(99, Number(rawJob.copies || 1))),
+    duplex: Boolean(rawJob.duplex ?? false),
+    mimeType: rawJob.mimeType || (Array.isArray(rawJob.files) && rawJob.files[0]?.mimeType) || 'application/pdf',
+    documentUrl: rawJob.documentUrl,
+    expectedSize: rawJob.expectedSize,
+    checksumSha256: rawJob.checksumSha256,
+    files: extractJobFiles(rawJob),
+  };
+
+  const existingJobs = getJobs();
+  if (!existingJobs.some((j) => j.id === job.id)) {
+    setStoreValue('jobs', [...existingJobs, job]);
+    syncRendererState();
+  }
+
+  // Never auto-reprint jobs already submitted/printing on cloud unless explicitly reconciled
+  if (['PRINT_SUBMITTED', 'PRINTING'].includes(String(rawJob.status || '').toUpperCase())) {
+    addLog(`Job ${job.id} arrived in post-submission status (${rawJob.status}); blocking duplicate print.`, 'warn', 'Recovery', 'Blocked');
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Needs Reconciliation', needsReconciliation: true }));
+    return;
+  }
+
+  const resolution = resolveTargetPrinter(job);
+  if (!resolution.printer) {
+    updateLocalJob(job.id, (j) => ({
+      ...j,
+      status: 'Waiting for Printer',
+      errorCode: resolution.errorCode,
+      errorMessage: resolution.reason,
+    }));
+    addLog(`Job ${job.id} waiting (${resolution.errorCode}): ${resolution.reason}`, 'warn', 'Routing', 'Waiting');
+    return;
+  }
+
+  const targetPrinter = resolution.printer;
+  activeJobIds.add(job.id);
+  void serializeOnPrinter(targetPrinter.systemName, async () => {
+    try {
+      await processJobOnPrinter(job, targetPrinter);
+    } finally {
+      activeJobIds.delete(job.id);
+    }
+  });
+}
 
 function startBackgroundSync(win: BrowserWindow) {
   if (syncInterval) clearInterval(syncInterval);
 
   syncInterval = setInterval(async () => {
-    const token = getStoreValue('workspaceToken') as string;
-    const backendUrl = getStoreValue('backendUrl') as string;
+    if (isSyncInFlight) return;
+    const token = getStoreValue('workspaceToken');
+    const backendUrl = getStoreValue('backendUrl');
     if (!token) return;
 
-    // Refresh printer status from system
-    const currentPrinters = getPrinters();
-    const currentJobs = getJobs();
-
+    isSyncInFlight = true;
     try {
-      const systemPrinters = await win.webContents.getPrintersAsync();
-      for (const p of currentPrinters) {
-        // Force BUSY/PRINTING if local state shows active print
-        const isActivelyPrinting = currentJobs.some(j => (j.printerId === p.id || j.overridePrinterId === p.id) && j.status === 'Printing');
-        
-        if (isActivelyPrinting) {
-          p.status = 'BUSY';
-        } else {
-          const sp = systemPrinters.find(sp => sp.name === p.name);
-          if (sp) {
-            // Mapping Windows status to FLUXA status
-            if (sp.status === 0) p.status = 'ONLINE';
-            else if (sp.status === 1) p.status = 'PAUSED';
-            else if (sp.status === 2) p.status = 'ERROR';
-            else if (sp.status === 8) p.status = 'OFFLINE';
-            else if (sp.status === 11) p.status = 'BUSY';
-            else p.status = 'ONLINE';
+      const currentPrinters = [...getPrinters()];
+      const currentJobs = getJobs();
+
+      try {
+        const systemPrinters = await discoverSystemPrinters(win);
+        for (const p of currentPrinters) {
+          const isActivelyPrinting =
+            activeJobIds.size > 0 &&
+            currentJobs.some(
+              (j) =>
+                (j.printerId === p.id || j.printerSystemName === p.systemName) &&
+                (j.status === 'Printing' || j.status === 'Submitting')
+            );
+          if (isActivelyPrinting || printerQueues.has(p.systemName)) {
+            p.status = 'BUSY';
           } else {
-            p.status = 'OFFLINE';
+            const sp = systemPrinters.find((item) => item.name === p.systemName || item.name === p.name);
+            if (sp) {
+              p.status = mapWindowsPrinterStatus(sp.rawStatus ?? sp.status);
+              p.rawStatus = sp.rawStatus;
+              if (sp.driverName) p.driverName = sp.driverName;
+              if (sp.portName) p.portName = sp.portName;
+            } else {
+              p.status = 'OFFLINE';
+            }
           }
         }
+        setStoreValue('printers', currentPrinters);
+      } catch {
+        // Non-fatal; proceed with cached printer snapshot
       }
-      setStoreValue('printers', currentPrinters);
-    } catch (e) {
-      // Ignore
-    }
 
-    // 1. Send Composite Heartbeat
-    const heartbeatPayload = {
-      connectorId: getStoreValue('connectorId'),
-      hostname: os.hostname(),
-      ipAddress: Object.values(os.networkInterfaces()).flat().find(i => i?.family === 'IPv4' && !i.internal)?.address || '127.0.0.1',
-      version: app.isPackaged ? app.getVersion() : '0.1.0-dev',
-      status: getStoreValue('connectorStatus'),
-      printers: currentPrinters.filter(p => p.enabled).map(p => ({
-        macAddress: p.macAddress || '',
-        status: p.status,
-        health: p.health >= 80 ? 'GOOD' : p.health >= 40 ? 'WARNING' : 'CRITICAL'
-      }))
-    };
+      const connectorId = getStoreValue('connectorId');
+      const heartbeatPayload = {
+        connectorId,
+        hostname: os.hostname(),
+        ipAddress:
+          Object.values(os.networkInterfaces())
+            .flat()
+            .find((i) => i?.family === 'IPv4' && !i.internal)?.address || '127.0.0.1',
+        version: app.isPackaged ? app.getVersion() : '1.0.0-dev',
+        status: getStoreValue('connectorStatus') || 'ONLINE',
+        printers: currentPrinters
+          .filter((p) => p.enabled)
+          .map((p) => ({
+            name: p.name,
+            macAddress: p.macAddress || p.hardwareKey,
+            discoveryId: p.hardwareKey,
+            connectionType: p.connectionType || 'USB',
+            brand: p.brand || detectPrinterBrand(p.systemName, p.driverName),
+            model: p.model || p.driverName || p.systemName,
+            ipAddress: p.ipAddress || 'local',
+            status: p.status,
+            health: p.health >= 80 ? 'GOOD' : p.health >= 40 ? 'WARNING' : 'CRITICAL',
+            capabilities: {
+              documentFormats: ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'],
+            },
+          })),
+      };
 
-    try {
       const response = await fetch(`${backendUrl}/api/v1/connector/heartbeat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-        body: JSON.stringify(heartbeatPayload)
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': token,
+          'x-connector-id': connectorId,
+        },
+        body: JSON.stringify(heartbeatPayload),
       });
 
       if (response.ok) {
         consecutiveFailures = 0;
         setStoreValue('connectorStatus', 'ONLINE');
-        const data = await response.json() as any;
-        
-        // Handle pending jobs from heartbeat response
-        if (data.jobs && data.jobs.length > 0) {
-          for (const job of data.jobs) {
-            const existing = currentJobs.find(j => j.id === job.id);
-            if (!existing) {
-              submitLocalJob({
-                id: job.id,
-                title: job.title || 'Cloud Print Job',
-                requiresColor: job.color || false,
-                paperSize: 'A4',
-                revenue: job.estimatedCost || 10,
-                pages: job.pageCount || 1,
-                copies: job.copies || 1,
-                duplex: job.duplex ?? true,
-                overridePrinterId: job.printerId,
-                status: job.status,
-                mimeType: job.files && job.files.length > 0 ? job.files[0].mimeType : 'application/pdf',
-                expectedSize: job.files && job.files.length > 0 ? job.files[0].fileSize : undefined,
-                checksumSha256: job.files && job.files.length > 0 ? job.files[0].checksumSha256 : undefined,
-                documentUrl: job.documentUrl || (job.files && job.files.length > 0 ? job.files[0].url : undefined)
-              });
+        const data = (await response.json()) as any;
+        if (Array.isArray(data.jobs)) {
+          for (const rawJob of data.jobs) {
+            if (!rawJob?.id) continue;
+            if (journal.shouldBlockAutoReprint(rawJob.id) || activeJobIds.has(rawJob.id)) continue;
+            const localExisting = getJobs().find((j) => j.id === rawJob.id);
+            if (!localExisting || localExisting.status === 'Waiting for Printer') {
+              void submitLocalJob(rawJob);
             }
           }
         }
-        
         setStoreValue('lastSync', new Date().toISOString());
+      } else if (response.status === 401) {
+        setStoreValue('connectorStatus', 'ERROR');
+        addLog('Authentication failed (HTTP 401). Re-pair workspace token.', 'error', 'Heartbeat', 'Failed');
       } else {
-        if (response.status === 401) {
-          setStoreValue('connectorStatus', 'ERROR');
-          addLog('Authentication failed. Check your workspace token.', 'error', 'Heartbeat', 'Failed');
-        } else {
-          consecutiveFailures++;
-          if (consecutiveFailures >= 3) {
-            setStoreValue('connectorStatus', 'DEGRADED');
-            addLog(`Heartbeat failed with status ${response.status}. Connector entering degraded state.`, 'warning', 'Heartbeat', 'Degraded');
-          }
+        consecutiveFailures++;
+        if (consecutiveFailures >= 3) {
+          setStoreValue('connectorStatus', 'DEGRADED');
+          addLog(`Heartbeat HTTP ${response.status}; connector degraded.`, 'warn', 'Heartbeat', 'Degraded');
         }
       }
     } catch (err: any) {
       consecutiveFailures++;
       if (consecutiveFailures >= 3) {
         setStoreValue('connectorStatus', 'OFFLINE');
-        addLog(`Network failure detected. Connector offline: ${err.message}`, 'error', 'Heartbeat', 'Offline');
+        addLog(`Network failure; connector offline: ${err?.message || err}`, 'error', 'Heartbeat', 'Offline');
       } else {
-        addLog(`Heartbeat retry ${consecutiveFailures}/3: ${err.message}`, 'warning', 'Heartbeat', 'Retrying');
+        addLog(`Heartbeat retry ${consecutiveFailures}/3: ${err?.message || err}`, 'warn', 'Heartbeat', 'Retrying');
       }
+    } finally {
+      isSyncInFlight = false;
+      syncRendererState();
     }
-
-    syncRendererState();
-  }, 10000);
+  }, 10_000);
 }
 
 function createWindow() {
@@ -1063,204 +1230,165 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true
-    }
+      contextIsolation: true,
+      sandbox: true,
+    },
   });
 
-  const isDev = !app.isPackaged;
-  if (isDev) {
+  if (!app.isPackaged) {
     const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
-    mainWindow.loadURL(devUrl);
+    void mainWindow.loadURL(devUrl);
     mainWindow.webContents.openDevTools();
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/renderer/index.html'));
+    void mainWindow.loadFile(path.join(__dirname, '../dist/renderer/index.html'));
   }
-
-  
 
   return mainWindow;
 }
 
-async function cleanupSpoolDir() {
-  const spoolDir = path.join(app.getPath('userData'), 'spool');
-  if (!fs.existsSync(spoolDir)) return;
-
-  try {
-    const files = await fsPromises.readdir(spoolDir);
-    for (const file of files) {
-      if (file.endsWith('.tmp') || file.endsWith('.partial')) {
-        await fsPromises.unlink(path.join(spoolDir, file)).catch(() => {});
-      }
-    }
-    // Also cleanup normalized temp
-    const normDir = path.join(spoolDir, 'normalized');
-    if (fs.existsSync(normDir)) {
-      const normFiles = await fsPromises.readdir(normDir);
-      for (const file of normFiles) {
-        if (file.endsWith('.tmp')) {
-          await fsPromises.unlink(path.join(normDir, file)).catch(() => {});
-        }
-      }
-    }
-  } catch (e) {
-    console.error("Spool cleanup failed:", e);
-  }
-}
-
 app.whenReady().then(async () => {
-  await cleanupSpoolDir();
+  journal = new JobJournal(getJournalPath());
+  await cleanupStaleTempFiles(getTempRoot());
   await reconcileJobs();
   const win = createWindow();
-  addLog('Desktop Connector initialized.', 'success', 'System', 'Ready');
-  const token = getStoreValue('workspaceToken') as string;
-  if (token) {
+  addLog('FLUXA Windows Desktop Connector initialized.', 'success', 'System', 'Ready', {
+    electronVersion: process.versions.electron,
+  });
+  if (getStoreValue('workspaceToken')) {
     startBackgroundSync(win);
   }
 });
 
 app.on('window-all-closed', () => {
+  if (syncInterval) clearInterval(syncInterval);
   if (process.platform !== 'darwin') app.quit();
 });
 
-ipcMain.handle('get-state', () => ({ 
-  printers: getPrinters(), 
-  jobs: getJobs(), 
-  analytics: getAnalytics(), 
-  logs: getLogs().slice(-100), 
-  workspaceConfig: getWorkspaceConfigObj() 
+// Narrow validated IPC surface (no nodeIntegration in renderer)
+ipcMain.handle('get-state', () => ({
+  printers: getPrinters(),
+  jobs: getJobs(),
+  analytics: getAnalytics(),
+  logs: getLogs().slice(-100),
+  workspaceConfig: getWorkspaceConfigObj(),
 }));
+
 ipcMain.handle('get-workspace-config', () => getWorkspaceConfigObj());
 
-ipcMain.handle('pair-workspace', async (e, config: { token: string; backendUrl?: string }) => {
-  const token = config.token.trim();
-  const backendUrl = (config.backendUrl || process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app').trim().replace(/\/$/, "");
-
+ipcMain.handle('pair-workspace', async (_e, config: { token?: string; backendUrl?: string }) => {
+  if (!config || typeof config !== 'object') throw new Error('Invalid pairing config.');
+  const token = String(config.token || '').trim();
   if (!token) throw new Error('Workspace Token is required.');
+  const backendUrl = validateBackendUrl(
+    config.backendUrl || process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app'
+  );
+  const connectorId = getStoreValue('connectorId');
 
   try {
     addLog(`Initiating pairing request to: ${backendUrl}`, 'info', 'Auth', 'In Progress');
-    
     const response = await fetch(`${backendUrl}/api/v1/connector/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': token }
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'x-connector-id': connectorId,
+      },
     });
-
     if (!response.ok) {
-      const errData = await response.json() as any;
-      throw new Error(errData.error || `Verification failed with code ${response.status}`);
+      const errData = (await response.json().catch(() => ({}))) as any;
+      throw new Error(errData.error || `Verification failed (HTTP ${response.status})`);
     }
 
-    const data = await response.json() as any;
+    const data = (await response.json()) as any;
     setStoreValue('workspaceToken', token);
-    setStoreValue('organizationName', data.organizationName);
-    setStoreValue('organizationId', data.organizationId);
+    setStoreValue('organizationName', data.organizationName || 'FLUXA Workspace');
+    setStoreValue('organizationId', data.organizationId || '');
     setStoreValue('backendUrl', backendUrl);
     setStoreValue('lastSync', new Date().toISOString());
 
     addLog(`Paired with Workspace: ${data.organizationName}`, 'success', 'Auth', 'Success');
-
     if (mainWindow) {
       await triggerAutomaticDeviceScan(token, backendUrl, mainWindow);
       startBackgroundSync(mainWindow);
     }
-
     return getWorkspaceConfigObj();
   } catch (err: any) {
-    addLog(`Pairing failed: ${err.message}`, 'error', 'Auth', 'Failed');
+    addLog(`Pairing failed: ${err?.message || err}`, 'error', 'Auth', 'Failed');
     throw err;
   }
 });
 
 ipcMain.handle('unpair-workspace', () => {
-  store.delete('workspaceToken');
-  store.delete('organizationName');
-  store.delete('organizationId');
-  store.delete('lastSync');
-  if (syncInterval) clearInterval(syncInterval);
+  setStoreValue('workspaceToken', '');
+  setStoreValue('organizationName', '');
+  setStoreValue('organizationId', '');
+  setStoreValue('lastSync', '');
   setStoreValue('printers', []);
+  if (syncInterval) {
+    clearInterval(syncInterval);
+    syncInterval = null;
+  }
+  syncRendererState();
   return getWorkspaceConfigObj();
 });
 
 ipcMain.handle('run-device-scan', async () => {
-  const token = getStoreValue('workspaceToken') as string;
-  const backendUrl = getStoreValue('backendUrl') as string;
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
   if (!token) throw new Error('Not paired.');
-  if (mainWindow) await triggerAutomaticDeviceScan(token, backendUrl, mainWindow);
+  await triggerAutomaticDeviceScan(token, backendUrl, mainWindow);
   return getWorkspaceConfigObj();
 });
 
 ipcMain.handle('get-system-printers', async () => {
-  if (mainWindow) {
-    return await mainWindow.webContents.getPrintersAsync();
-  }
-  return [];
+  return discoverSystemPrinters(mainWindow);
 });
 
-ipcMain.handle('add-printer', async (e, name: string) => {
-  const token = getStoreValue('workspaceToken') as string;
-  const backendUrl = getStoreValue('backendUrl') as string;
+ipcMain.handle('add-printer', async (_e, name: unknown) => {
+  if (typeof name !== 'string' || !name.trim()) throw new Error('Valid Windows printer name required.');
+  const token = getStoreValue('workspaceToken');
+  const backendUrl = getStoreValue('backendUrl');
+  const connectorId = getStoreValue('connectorId');
   if (!token) throw new Error('Not paired.');
-  
-  if (mainWindow) {
-    const systemPrinters = await mainWindow.webContents.getPrintersAsync();
-    const p = systemPrinters.find((sp: any) => sp.name === name);
-    if (!p) throw new Error('Printer not found on system.');
-    
-    const response = await fetch(`${backendUrl}/api/v1/connector/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': token },
-      body: JSON.stringify({ name: p.name, macAddress: p.name, ipAddress: 'local', brand: 'System', model: p.name })
-    });
-    
-    if (!response.ok) {
-      const errData = await response.json() as any;
-      throw new Error(errData.error || `Failed to register printer on cloud`);
-    }
-    
-    const result = await response.json() as any;
-    const printers = getPrinters();
-    const existing = printers.find(existing => existing.name === p.name);
-    if (!existing) {
-      printers.push({
-        id: result.printer?.id || myCrypto.randomUUID(),
-        name: p.name,
-        status: p.status === 0 ? 'ONLINE' : 'OFFLINE',
-        priority: 5,
-        supportsColor: true,
-        supportedSizes: ['A4', 'Letter'],
-        speedMsPerPage: 1500,
-        enabled: true,
-        health: 100,
-        macAddress: p.name,
-        ipAddress: 'local',
-        connectionType: p.isDefault ? 'DEFAULT' : 'USB'
-      });
-      setStoreValue('printers', printers);
-    }
-  }
+
+  const systemPrinters = await discoverSystemPrinters(mainWindow);
+  const found = systemPrinters.find((sp) => sp.name === name.trim());
+  if (!found) throw new Error(`Printer "${name}" not found on Windows.`);
+
+  const registered = await registerSingleSystemPrinter(found, token, backendUrl, connectorId);
+  if (!registered) throw new Error(`Failed to register printer "${name}" with FLUXA Cloud.`);
+  syncRendererState();
   return getPrinters();
 });
 
-ipcMain.handle('update-printer', (e, id: string, updates: any) => {
-  const printers = getPrinters().map(p => p.id === id ? { ...p, ...updates } : p);
+ipcMain.handle('update-printer', (_e, id: unknown, updates: unknown) => {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid printer id.');
+  const cleanUpdates = sanitizePrinterUpdate(updates);
+  const printers = getPrinters().map((p) => (p.id === id ? { ...p, ...cleanUpdates } : p));
   setStoreValue('printers', printers);
+  syncRendererState();
   return printers;
 });
 
-ipcMain.handle('submit-job', (e, job: any) => {
-  submitLocalJob(job);
+ipcMain.handle('submit-job', (_e, job: unknown) => {
+  void submitLocalJob(job).catch((err: any) => {
+    addLog(`IPC submit-job rejected: ${err?.message || err}`, 'error', 'IPC', 'Failed');
+  });
   return { jobs: getJobs(), analytics: getAnalytics() };
 });
 
 ipcMain.handle('get-diagnostics', () => ({
-  os: os.type() + ' ' + os.release(),
+  os: `${os.type()} ${os.release()}`,
   arch: os.arch(),
   cpus: os.cpus().length,
-  freeMem: Math.round(os.freemem() / 1024 / 1024) + ' MB',
-  totalMem: Math.round(os.totalmem() / 1024 / 1024) + ' MB',
+  freeMem: `${Math.round(os.freemem() / 1024 / 1024)} MB`,
+  totalMem: `${Math.round(os.totalmem() / 1024 / 1024)} MB`,
   uptime: os.uptime(),
-  dbEncrypted: false, certSigned: app.isPackaged,
-  connectorVersion: app.getVersion()
+  dbEncrypted: true,
+  certSigned: app.isPackaged,
+  connectorVersion: app.getVersion(),
+  electronVersion: process.versions.electron,
+  tempDir: getTempRoot(),
 }));
 
 ipcMain.handle('clear-logs', () => {
@@ -1268,7 +1396,12 @@ ipcMain.handle('clear-logs', () => {
   return [];
 });
 
-ipcMain.handle('trigger-update', () => {
-  autoUpdater.downloadUpdate();
-  return true;
+ipcMain.handle('trigger-update', async () => {
+  try {
+    await autoUpdater.downloadUpdate();
+    return true;
+  } catch (err: any) {
+    addLog(`Auto-update failed: ${err?.message || err}`, 'warn', 'Updater', 'Failed');
+    return false;
+  }
 });

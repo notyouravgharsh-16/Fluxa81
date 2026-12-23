@@ -380,22 +380,28 @@ export async function processOcrJob(
         }
       });
 
-      // If this file belongs to a PrintJob, we might want to update the overall PrintJob status
-      // In this architecture, once a file is processed and ready, the job moves to READY for collection
       const file = await tx.printJobFile.findUnique({
         where: { id: job.printJobFileId },
         select: { printJobId: true }
       });
 
       if (file?.printJobId) {
-        // Transition the parent PrintJob to READY now that its file is processed
-        await tx.printJob.update({
-          where: { id: file.printJobId },
-          data: { 
-            status: "READY",
-            pageCount: analysis.pageCount // For single file jobs, this ensures accuracy
-          }
+        // Multi-file preservation: only mark parent job READY once EVERY attached file is READY.
+        const siblingFiles = await tx.printJobFile.findMany({
+          where: { printJobId: file.printJobId },
+          select: { id: true, status: true },
         });
+        const allFilesReady = siblingFiles.length > 0 && siblingFiles.every((f) => f.status === "READY");
+
+        if (allFilesReady) {
+          await tx.printJob.update({
+            where: { id: file.printJobId },
+            data: {
+              status: "READY",
+              ...(siblingFiles.length === 1 ? { pageCount: analysis.pageCount } : {}),
+            },
+          });
+        }
       }
     }
 

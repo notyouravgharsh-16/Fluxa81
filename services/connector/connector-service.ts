@@ -1,10 +1,24 @@
-import { prisma } from "@/database/client";
-import { logger } from "@/services/audit/logger";
+import { prisma as defaultPrisma } from "@/database/client";
+import { logger as defaultLogger } from "@/services/audit/logger";
 import { completedAtForStatus } from "@/services/print-jobs/status-utils";
+import {
+  ACTIVE_INFLIGHT_JOB_STATUSES,
+  PRE_SUBMISSION_CLAIM_STATUSES,
+  POST_SUBMISSION_INFLIGHT_STATUSES,
+  canRecoverPrintJob,
+  evaluateClaimDecision,
+  normalizeCompletionConfidence,
+  normalizeErrorStage,
+  resolveEffectiveHeartbeatPrinterStatus,
+  validateConnectorStatusTransition,
+  type CompletionConfidence,
+  type ConnectorMutableStatus,
+  type RecoveryTargetStatus,
+} from "@/services/print-jobs/status-machine";
 import { z } from "zod";
 import {
-  upsertPrinterFromDiscovery,
-  updatePrinterTelemetry,
+  upsertPrinterFromDiscovery as defaultUpsertPrinterFromDiscovery,
+  updatePrinterTelemetry as defaultUpdatePrinterTelemetry,
 } from "@/services/printers/printer-service";
 import {
   deriveStablePrinterIdentity,
@@ -15,40 +29,30 @@ import {
   type HeartbeatPrinterPayload,
 } from "@/services/connector/printer-heartbeat-utils";
 import { randomBytes } from "node:crypto";
-import { createSignedFileUrl, checkFileExists } from "@/services/storage/supabase-storage";
+import {
+  createSignedFileUrl as defaultCreateSignedFileUrl,
+} from "@/services/storage/supabase-storage";
 
-export async function verifyOrganizationApiKey(key: string) {
-  const apiKey = await prisma.organizationApiKey.findUnique({
-    where: { key },
-    include: { organization: true },
-  });
+const CLAIM_LEASE_MS = 10 * 60 * 1000;
+const STATUS_LEASE_REFRESH_MS = 15 * 60 * 1000;
 
-  if (!apiKey || (apiKey.expiresAt && apiKey.expiresAt < new Date())) {
-    return null;
-  }
-
-  // Do not block high-frequency connector polling on telemetry writes.
-  void prisma.organizationApiKey
-    .update({
-      where: { id: apiKey.id },
-      data: { lastUsedAt: new Date() },
-    })
-    .catch((error) => logger.warn("CONNECTOR_API_KEY_TOUCH_FAILED", { error: error.message }));
-
-  return { organization: apiKey.organization, apiKeyId: apiKey.id };
+export interface ConnectorServiceDeps {
+  prisma: any;
+  logger: typeof defaultLogger;
+  upsertPrinterFromDiscovery: typeof defaultUpsertPrinterFromDiscovery;
+  updatePrinterTelemetry: typeof defaultUpdatePrinterTelemetry;
+  createSignedFileUrl: typeof defaultCreateSignedFileUrl;
+  now: () => Date;
 }
 
-export async function createOrganizationApiKey(organizationId: string, name: string) {
-  const key = `fluxa_${randomBytes(32).toString("hex")}`;
-
-  return prisma.organizationApiKey.create({
-    data: {
-      organizationId,
-      name,
-      key,
-    },
-  });
-}
+const defaultDeps: ConnectorServiceDeps = {
+  prisma: defaultPrisma,
+  logger: defaultLogger,
+  upsertPrinterFromDiscovery: defaultUpsertPrinterFromDiscovery,
+  updatePrinterTelemetry: defaultUpdatePrinterTelemetry,
+  createSignedFileUrl: defaultCreateSignedFileUrl,
+  now: () => new Date(),
+};
 
 const registerPrinterSchema = z.object({
   name: z.string(),
@@ -56,162 +60,44 @@ const registerPrinterSchema = z.object({
   ipAddress: z.string().optional(),
   brand: z.string().optional(),
   model: z.string().optional(),
+  connectorId: z.string().optional(),
 });
 
-export async function registerPrinter(organizationId: string, data: any) {
-  const validated = registerPrinterSchema.parse(data);
-  if (isNonPrinterHardware(validated)) {
-    throw new Error(`Device "${validated.name}" is a non-printer peripheral and cannot be registered as a printer.`);
-  }
-  return upsertPrinterFromDiscovery(organizationId, validated);
-}
-
 const compositeHeartbeatSchema = z.object({
-  connectorId: z.string(),
+  connectorId: z.string().min(1),
   hostname: z.string().optional(),
   ipAddress: z.string().optional(),
   version: z.string().optional(),
   status: z.enum(["ONLINE", "OFFLINE", "STARTING", "ERROR", "DEGRADED"]),
-  printers: z.array(z.object({
-    name: z.string().optional(),
-    macAddress: z.string().optional(),
-    connectionType: z.enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"]).optional(),
-    brand: z.string().optional(),
-    model: z.string().optional(),
-    ipAddress: z.string().optional(),
-    discoveryId: z.string().optional(),
-    status: z.enum(["ONLINE", "OFFLINE", "BUSY", "ERROR", "MAINTENANCE", "PAUSED"]),
-    health: z.enum(["GOOD", "WARNING", "CRITICAL", "UNKNOWN"]).optional(),
-    inkLevel: z.any().optional(),
-    capabilities: z.object({
-      protocol: z.string().optional(),
-      port: z.number().int().optional(),
-      resourcePath: z.string().optional(),
-      secure: z.boolean().optional(),
-      documentFormats: z.array(z.string()).optional(),
-      bluetoothClassMajor: z.number().int().optional(),
-      bluetoothHasRenderService: z.boolean().optional(),
-      serviceUuids: z.array(z.string()).optional(),
-    }).optional(),
-  })),
+  printers: z.array(
+    z.object({
+      name: z.string().optional(),
+      macAddress: z.string().optional(),
+      connectionType: z
+        .enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"])
+        .optional(),
+      brand: z.string().optional(),
+      model: z.string().optional(),
+      ipAddress: z.string().optional(),
+      discoveryId: z.string().optional(),
+      status: z.enum(["ONLINE", "OFFLINE", "BUSY", "ERROR", "MAINTENANCE", "PAUSED"]),
+      health: z.enum(["GOOD", "WARNING", "CRITICAL", "UNKNOWN"]).optional(),
+      inkLevel: z.any().optional(),
+      capabilities: z
+        .object({
+          protocol: z.string().optional(),
+          port: z.number().int().optional(),
+          resourcePath: z.string().optional(),
+          secure: z.boolean().optional(),
+          documentFormats: z.array(z.string()).optional(),
+          bluetoothClassMajor: z.number().int().optional(),
+          bluetoothHasRenderService: z.boolean().optional(),
+          serviceUuids: z.array(z.string()).optional(),
+        })
+        .optional(),
+    })
+  ),
 });
-
-export async function processCompositeHeartbeat(organizationId: string, apiKeyId: string, data: any) {
-  const validated = compositeHeartbeatSchema.parse(data);
-
-  // 1. Update Connector Health (find by apiKeyId or validated.connectorId)
-  let connector = await prisma.connector.findFirst({
-    where: {
-      organizationId,
-      OR: [
-        { apiKeyId },
-        { id: validated.connectorId },
-      ],
-    },
-  });
-
-  if (connector) {
-    connector = await prisma.connector.update({
-      where: { id: connector.id },
-      data: {
-        status: validated.status,
-        lastSeenAt: new Date(),
-        hostname: validated.hostname,
-        ipAddress: validated.ipAddress,
-        version: validated.version,
-        apiKeyId,
-      },
-    });
-  } else {
-    connector = await prisma.connector.create({
-      data: {
-        id: validated.connectorId,
-        organizationId,
-        name: validated.hostname || `Connector-${validated.connectorId.slice(0, 8)}`,
-        status: validated.status,
-        hostname: validated.hostname,
-        ipAddress: validated.ipAddress,
-        version: validated.version,
-        apiKeyId,
-      },
-    });
-  }
-
-  // A full connector heartbeat is a snapshot: printers previously attached to
-  // this connector but absent from it are no longer live.
-  const validPrinters: HeartbeatPrinterPayload[] = validated.printers
-    .filter((printer) => isSupportedPrinterHeartbeat(printer))
-    .filter((printer) => deriveStablePrinterIdentity(printer) !== null);
-
-  if (validated.printers.length > validPrinters.length) {
-    logger.warn("HEARTBEAT_PRINTER_REJECTED", {
-      connectorId: connector.id,
-      rejectedCount: validated.printers.length - validPrinters.length,
-    });
-  }
-
-  if (validated.status === "OFFLINE" || validPrinters.length === 0) {
-    await prisma.printer.updateMany({
-      where: {
-        connectorId: connector.id,
-        status: { in: ["ONLINE", "BUSY", "PAUSED"] },
-      },
-      data: { status: "OFFLINE" },
-    });
-  } else {
-    const activeIds = validPrinters
-      .map((p) => deriveStablePrinterIdentity(p))
-      .filter((id): id is string => Boolean(id));
-    const activeNames = validPrinters.map((p) => p.name).filter(Boolean) as string[];
-    await prisma.printer.updateMany({
-      where: {
-        connectorId: connector.id,
-        status: { in: ["ONLINE", "BUSY", "PAUSED"] },
-        ...(activeIds.length ? { macAddress: { notIn: activeIds } } : {}),
-        ...(activeNames.length ? { name: { notIn: activeNames } } : {}),
-      },
-      data: { status: "OFFLINE" },
-    });
-  }
-
-  // 2. Update Printer Telemetry
-  for (const p of validPrinters) {
-    try {
-      const stableIdentity = deriveStablePrinterIdentity(p);
-      if (!stableIdentity) continue;
-
-      const printer = await upsertPrinterFromDiscovery(organizationId, {
-        name: p.name || stableIdentity,
-        macAddress: stableIdentity,
-        connectionType: mapHeartbeatConnectionType(p.connectionType, p.capabilities?.protocol),
-        brand: p.brand,
-        model: p.model,
-        ipAddress: p.ipAddress,
-        driver: p.capabilities?.protocol,
-        supportedFileTypes: extractSupportedFileTypes(p),
-      });
-
-      await prisma.printer.update({
-        where: { id: printer.id },
-        data: {
-          status: p.status as any,
-          health: p.health as any,
-          lastSeenAt: new Date(),
-          connectorId: connector.id,
-          inkLevel: p.inkLevel as any,
-          ...(p.ipAddress ? { ipAddress: p.ipAddress } : {}),
-        },
-      });
-    } catch (e: any) {
-      logger.error("HEARTBEAT_PRINTER_UPDATE_FAILED", {
-        printerIdentity: deriveStablePrinterIdentity(p) || p.name || "unknown",
-        error: e?.message || String(e),
-      });
-    }
-  }
-
-  return connector;
-}
 
 const heartbeatSchema = z.object({
   macAddress: z.string(),
@@ -220,145 +106,60 @@ const heartbeatSchema = z.object({
   inkLevel: z.any().optional(),
 });
 
-export async function printerHeartbeat(organizationId: string, data: any) {
-  const validated = heartbeatSchema.parse(data);
-
-  const printer = await prisma.printer.findUnique({
-    where: {
-      organizationId_macAddress: {
-        organizationId,
-        macAddress: validated.macAddress,
-      },
-    },
-  });
-
-  if (!printer) throw new Error("Printer not registered");
-
-  return updatePrinterTelemetry(printer.id, validated);
+function inferProtocolFromPrinter(printer?: {
+  driver?: string | null;
+  connectionType?: string | null;
+} | null): string | null {
+  if (!printer) return null;
+  return printer.driver || printer.connectionType || null;
 }
 
-export async function getPendingJobsForPrinter(organizationId: string, macAddress: string) {
-  const printer = await prisma.printer.findUnique({
-    where: {
-      organizationId_macAddress: {
-        organizationId,
-        macAddress,
-      },
-    },
-  });
+export function createConnectorService(overrides: Partial<ConnectorServiceDeps> = {}) {
+  const deps: ConnectorServiceDeps = { ...defaultDeps, ...overrides };
 
-  if (!printer) return [];
+  async function buildConnectorJobPayload(job: any) {
+    const orderedFiles = [...(job.files || [])].sort((a: any, b: any) => {
+      const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      if (aTime !== bTime) return aTime - bTime;
+      return String(a.id).localeCompare(String(b.id));
+    });
 
-  return prisma.printJob.findMany({
-    where: {
-      printerId: printer.id,
-      status: "PRINTING",
-    },
-    include: { files: true },
-  });
-}
-
-export async function getPendingJobsForOrganization(organizationId: string, connectorId?: string) {
-  const jobs = await prisma.printJob.findMany({
-    where: {
-      organizationId,
-      OR: [
-        // Stage 1 Cloud Delivery: jobs ready for delivery to terminal regardless of printer online state
-        { 
-          status: { in: ["RELEASED", "WAITING_FOR_PRINTER"] as const },
-          OR: [
-            { printerId: null },
-            {
-              printer: {
-                organizationId,
-                OR: [
-                  ...(connectorId ? [{ connectorId }] : []),
-                  { connectorId: null }
-                ]
-              }
-            }
-          ]
-        },
-        // In-flight jobs actively claimed or processing on this connector
-        { 
-          status: { in: ["CLAIMED", "PROCESSING", "PRINT_SUBMITTED", "PRINTING"] },
-          ...(connectorId ? {
-            OR: [
-              { claimedByConnectorId: connectorId },
-              { printer: { connectorId } }
-            ]
-          } : {}),
-          OR: [
-            { claimExpiresAt: { lt: new Date() } },
-            ...(connectorId ? [{ claimedByConnectorId: connectorId }] : [])
-          ]
-        }
-      ]
-    },
-    include: {
-      files: true,
-      printer: true,
-    },
-    orderBy: { createdAt: "asc" },
-  });
-
-  const eligibleJobs: any[] = [];
-
-  for (const job of jobs) {
-    if (!job.files || job.files.length === 0) {
-      logger.warn("JOB_DISCOVERY_EXCLUDED", { jobId: job.id, reason: "no_files" });
-      continue;
+    if (orderedFiles.length === 0) {
+      return { eligible: false as const, reason: "no_files" as const };
     }
 
-    // Process files for this job
     const filesWithUrls: any[] = [];
-    let allFilesValid = true;
-
-    for (const file of job.files) {
+    for (const file of orderedFiles) {
       if (!file.storageKey || !file.checksumSha256 || !file.storageVerifiedAt) {
-        logger.error("CONNECTOR_FILE_MISSING", { 
-          jobId: job.id, 
-          fileId: file.id,
-          reason: "missing_storage_key",
-          organizationId
-        });
-        allFilesValid = false;
-        break;
-      }
-
-      try {
-        // Fast local HMAC URL generation with fileId and jobId for unambiguous resolution
-        const url = await createSignedFileUrl(file.storageKey, 3600, { fileId: file.id, jobId: job.id });
-        
-        filesWithUrls.push({
-          id: file.id,
-          fileName: file.fileName,
-          fileSize: file.fileSize,
-          mimeType: file.mimeType,
-          checksumSha256: file.checksumSha256,
-          storageKey: file.storageKey,
-          url
-        });
-      } catch (e: any) {
-        logger.error("CONNECTOR_SIGNED_URL_FAILED", {
+        deps.logger.error("CONNECTOR_FILE_MISSING", {
           jobId: job.id,
-          fileId: file.id,
-          error: e.message,
-          organizationId
+          printerId: job.printerId ?? null,
+          reason: "missing_storage_key",
+          organizationId: job.organizationId,
         });
-        allFilesValid = false;
-        break;
+        return { eligible: false as const, reason: "missing_storage_key" as const };
       }
-    }
 
-    if (allFilesValid && filesWithUrls.length > 0) {
-      logger.info("JOB_DISCOVERED", { 
-        jobId: job.id, 
-        organizationId,
-        printerId: job.printerId,
+      const url = await deps.createSignedFileUrl(file.storageKey, 3600, {
+        fileId: file.id,
+        jobId: job.id,
       });
 
-      eligibleJobs.push({
+      filesWithUrls.push({
+        id: file.id,
+        fileName: file.fileName,
+        fileSize: file.fileSize,
+        mimeType: file.mimeType,
+        checksumSha256: file.checksumSha256,
+        storageKey: file.storageKey,
+        url,
+      });
+    }
+
+    return {
+      eligible: true as const,
+      payload: {
         id: job.id,
         title: job.title,
         status: job.status,
@@ -368,409 +169,1189 @@ export async function getPendingJobsForOrganization(organizationId: string, conn
         pageCount: job.pageCount,
         estimatedCost: job.estimatedCost ? Number(job.estimatedCost) : null,
         printerId: job.printerId,
+        claimedByConnectorId: job.claimedByConnectorId ?? null,
+        claimExpiresAt: job.claimExpiresAt ?? null,
+        currentPrintAttemptId: job.currentPrintAttemptId ?? null,
+        lastSpoolerJobId: job.lastSpoolerJobId ?? null,
+        fileCount: filesWithUrls.length,
         files: filesWithUrls,
-        printer: job.printer ? {
-          id: job.printer.id,
-          name: job.printer.name,
-          status: job.printer.status,
-          macAddress: job.printer.macAddress,
-          ipAddress: job.printer.ipAddress
-        } : null,
-        // Legacy compatibility for single-file connectors
+        printer: job.printer
+          ? {
+              id: job.printer.id,
+              name: job.printer.name,
+              status: job.printer.status,
+              macAddress: job.printer.macAddress,
+              ipAddress: job.printer.ipAddress,
+              connectorId: job.printer.connectorId ?? null,
+              driver: job.printer.driver ?? null,
+              connectionType: job.printer.connectionType ?? null,
+            }
+          : null,
+        // Single-file compatibility field; connectors must prefer `files[]` for multi-file jobs.
         documentUrl: filesWithUrls[0].url,
-      });
-      console.log("[TRACE_CONNECTOR_POLL] CONNECTOR_JOB_ELIGIBLE", { 
-        jobId: job.id, 
-        printerId: job.printerId,
-        organizationId
-      });
-    } else {
-      logger.warn("JOB_DISCOVERY_EXCLUDED", { 
-        jobId: job.id,
-        reason: allFilesValid ? "no_files" : "validation_error",
-        organizationId
+      },
+    };
+  }
+
+  /**
+   * Resolves an independent connector terminal strictly by (organizationId, connectorId).
+   * Shared organization API keys never collapse distinct terminals into a single record.
+   */
+  async function resolveConnectorTerminal(
+    organizationId: string,
+    apiKeyId: string,
+    connectorId: string,
+    metadata?: { hostname?: string; ipAddress?: string; version?: string; status?: string }
+  ) {
+    const existing = await deps.prisma.connector.findUnique({
+      where: { id: connectorId },
+    });
+
+    if (existing && existing.organizationId !== organizationId) {
+      throw new Error("CONNECTOR_ORGANIZATION_MISMATCH");
+    }
+
+    const now = deps.now();
+    if (existing) {
+      if (existing.apiKeyId && existing.apiKeyId !== apiKeyId) {
+        const previousKey = await deps.prisma.organizationApiKey.findUnique({
+          where: { id: existing.apiKeyId },
+        });
+        const previousKeyActive =
+          Boolean(previousKey) && (!previousKey.expiresAt || previousKey.expiresAt >= now);
+        if (previousKeyActive) {
+          throw new Error("CONNECTOR_IDENTITY_CONFLICT");
+        }
+      }
+
+      return deps.prisma.connector.update({
+        where: { id: connectorId },
+        data: {
+          status: metadata?.status ?? existing.status,
+          lastSeenAt: now,
+          ...(metadata?.hostname !== undefined ? { hostname: metadata.hostname } : {}),
+          ...(metadata?.ipAddress !== undefined ? { ipAddress: metadata.ipAddress } : {}),
+          ...(metadata?.version !== undefined ? { version: metadata.version } : {}),
+          apiKeyId,
+        },
       });
     }
+
+    return deps.prisma.connector.create({
+      data: {
+        id: connectorId,
+        organizationId,
+        name: metadata?.hostname || `Connector-${connectorId.slice(0, 8)}`,
+        status: metadata?.status ?? "ONLINE",
+        hostname: metadata?.hostname,
+        ipAddress: metadata?.ipAddress,
+        version: metadata?.version,
+        lastSeenAt: now,
+        apiKeyId,
+      },
+    });
   }
 
-  return eligibleJobs;
-}
+  async function verifyOrganizationApiKey(key: string) {
+    const apiKey = await deps.prisma.organizationApiKey.findUnique({
+      where: { key },
+      include: { organization: true },
+    });
 
-export async function updatePrintJobStatusFromConnector(
-  organizationId: string,
-  connectorId: string,
-  jobId: string,
-  status: "CLAIMED" | "PROCESSING" | "PRINT_SUBMITTED" | "PRINTING" | "COMPLETED" | "FAILED",
-  params?: {
-    notes?: string;
-    printAttemptId?: string;
-    spoolerJobId?: string;
-    errorStage?: string;
-    errorCode?: string;
+    if (!apiKey || (apiKey.expiresAt && apiKey.expiresAt < deps.now())) {
+      return null;
+    }
+
+    void deps.prisma.organizationApiKey
+      .update({
+        where: { id: apiKey.id },
+        data: { lastUsedAt: deps.now() },
+      })
+      .catch((error: any) =>
+        deps.logger.warn("CONNECTOR_API_KEY_TOUCH_FAILED", { error: error.message })
+      );
+
+    return { organization: apiKey.organization, apiKeyId: apiKey.id };
   }
-) {
-  const { notes, printAttemptId, spoolerJobId, errorStage, errorCode } = params || {};
-  
-  const job = await prisma.printJob.findFirst({
-    where: { id: jobId, organizationId },
-    include: { printer: true },
-  });
 
-  if (!job) throw new Error("Job not found");
+  async function createOrganizationApiKey(organizationId: string, name: string) {
+    const key = `fluxa_${randomBytes(32).toString("hex")}`;
 
-  let isAuthorized = false;
-  if (job.claimedByConnectorId === connectorId) {
-    isAuthorized = true;
-  } else if (job.printerId && job.printer) {
-    if (job.printer.connectorId === connectorId) {
-      isAuthorized = true;
+    return deps.prisma.organizationApiKey.create({
+      data: {
+        organizationId,
+        name,
+        key,
+      },
+    });
+  }
+
+  async function registerPrinter(organizationId: string, data: any) {
+    const validated = registerPrinterSchema.parse(data);
+    if (isNonPrinterHardware(validated)) {
+      throw new Error(
+        `Device "${validated.name}" is a non-printer peripheral and cannot be registered as a printer.`
+      );
+    }
+    return deps.upsertPrinterFromDiscovery(organizationId, validated);
+  }
+
+  async function syncPrinterBusyStatus(
+    db: any,
+    organizationId: string,
+    printerId: string | null | undefined,
+    excludeJobId?: string
+  ) {
+    if (!printerId) return;
+
+    const activeJobsOnPrinter = await db.printJob.count({
+      where: {
+        organizationId,
+        printerId,
+        ...(excludeJobId ? { id: { not: excludeJobId } } : {}),
+        status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
+      },
+    });
+
+    await db.printer.update({
+      where: { id: printerId },
+      data: { status: activeJobsOnPrinter > 0 ? "BUSY" : "ONLINE" },
+    });
+  }
+
+  async function processCompositeHeartbeat(
+    organizationId: string,
+    apiKeyId: string,
+    data: any
+  ) {
+    const validated = compositeHeartbeatSchema.parse(data);
+    const now = deps.now();
+
+    const connector = await resolveConnectorTerminal(
+      organizationId,
+      apiKeyId,
+      validated.connectorId,
+      {
+        hostname: validated.hostname,
+        ipAddress: validated.ipAddress,
+        version: validated.version,
+        status: validated.status,
+      }
+    );
+
+    const validPrinters: HeartbeatPrinterPayload[] = validated.printers
+      .filter((printer) => isSupportedPrinterHeartbeat(printer))
+      .filter((printer) => deriveStablePrinterIdentity(printer) !== null);
+
+    if (validated.printers.length > validPrinters.length) {
+      deps.logger.warn("HEARTBEAT_PRINTER_REJECTED", {
+        connectorId: connector.id,
+        organizationId,
+        rejectedCount: validated.printers.length - validPrinters.length,
+      });
+    }
+
+    // Only manage printers bound to THIS connector terminal; never disturb other terminals.
+    if (validated.status === "OFFLINE" || validPrinters.length === 0) {
+      await deps.prisma.printer.updateMany({
+        where: {
+          organizationId,
+          connectorId: connector.id,
+          status: { in: ["ONLINE", "BUSY", "PAUSED"] },
+        },
+        data: { status: "OFFLINE" },
+      });
     } else {
-      const existingPrinterConnector = job.printer.connectorId
-        ? await prisma.connector.findUnique({ where: { id: job.printer.connectorId } })
-        : null;
-      const currentConnector = await prisma.connector.findUnique({ where: { id: connectorId } });
+      const activeIds = validPrinters
+        .map((p) => deriveStablePrinterIdentity(p))
+        .filter((id): id is string => Boolean(id));
 
-      if (
-        existingPrinterConnector &&
-        currentConnector &&
-        existingPrinterConnector.apiKeyId &&
-        existingPrinterConnector.apiKeyId === currentConnector.apiKeyId
-      ) {
-        isAuthorized = true;
+      await deps.prisma.printer.updateMany({
+        where: {
+          organizationId,
+          connectorId: connector.id,
+          status: { in: ["ONLINE", "BUSY", "PAUSED"] },
+          ...(activeIds.length ? { macAddress: { notIn: activeIds } } : {}),
+        },
+        data: { status: "OFFLINE" },
+      });
+    }
+
+    for (const p of validPrinters) {
+      const stableIdentity = deriveStablePrinterIdentity(p);
+      if (!stableIdentity) continue;
+
+      try {
+        const printer = await deps.upsertPrinterFromDiscovery(organizationId, {
+          name: p.name || stableIdentity,
+          macAddress: stableIdentity,
+          connectionType: mapHeartbeatConnectionType(
+            p.connectionType,
+            p.capabilities?.protocol
+          ),
+          brand: p.brand,
+          model: p.model,
+          ipAddress: p.ipAddress,
+          driver: p.capabilities?.protocol,
+          supportedFileTypes: extractSupportedFileTypes(p),
+          connectorId: connector.id,
+        });
+
+        const activeJobCount = await deps.prisma.printJob.count({
+          where: {
+            organizationId,
+            printerId: printer.id,
+            status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
+          },
+        });
+
+        const nextStatus = resolveEffectiveHeartbeatPrinterStatus({
+          reportedStatus: p.status,
+          activeJobCount,
+        });
+
+        if (activeJobCount > 0 && p.status === "ONLINE") {
+          deps.logger.info("HEARTBEAT_BUSY_PRESERVED", {
+            jobId: null,
+            connectorId: connector.id,
+            printerId: printer.id,
+            protocol: p.capabilities?.protocol || null,
+            transition: `BUSY -> BUSY (suppressed ONLINE overwrite while ${activeJobCount} job(s) active)`,
+          });
+        }
+
+        await deps.prisma.printer.update({
+          where: { id: printer.id },
+          data: {
+            status: nextStatus as any,
+            health: p.health as any,
+            lastSeenAt: now,
+            connectorId: connector.id,
+            inkLevel: p.inkLevel as any,
+            ...(p.ipAddress ? { ipAddress: p.ipAddress } : {}),
+          },
+        });
+      } catch (e: any) {
+        deps.logger.error("HEARTBEAT_PRINTER_UPDATE_FAILED", {
+          connectorId: connector.id,
+          printerIdentity: stableIdentity,
+          error: e?.message || String(e),
+        });
       }
     }
-  } else if (!job.printerId) {
-    isAuthorized = true;
+
+    return connector;
   }
 
-  if (!isAuthorized) {
-    throw new Error("CONNECTOR_NOT_ASSIGNED_TO_PRINTER");
-  }
+  async function printerHeartbeat(organizationId: string, data: any) {
+    const validated = heartbeatSchema.parse(data);
 
-  // Verify ownership if already claimed
-  if (job.claimedByConnectorId && job.claimedByConnectorId !== connectorId) {
-    // Check if lease expired
-    if (job.claimExpiresAt && job.claimExpiresAt > new Date()) {
-      throw new Error("Job claimed by another connector");
-    }
-  }
-
-  // Prevent moving backwards (simple version)
-  const statusOrder: Record<string, number> = {
-    "RELEASED": 0,
-    "WAITING_FOR_PRINTER": 0,
-    "CLAIMED": 1,
-    "PROCESSING": 2,
-    "PRINT_SUBMITTED": 3,
-    "PRINTING": 4,
-    "COMPLETED": 5,
-    "FAILED": 5,
-    "CANCELLED": 5,
-    "STUCK": 5
-  };
-
-  if (statusOrder[job.status] > statusOrder[status]) {
-    logger.warn("STATUS_BACKWARDS_REJECTED", { jobId, from: job.status, to: status, connectorId });
-    return job; // Silently ignore or return current
-  }
-
-  const updatedJob = await prisma.printJob.update({
-    where: { id: jobId, organizationId },
-    data: {
-      status,
-      completedAt: ["COMPLETED", "FAILED", "CANCELLED"].includes(status) ? completedAtForStatus(status) : undefined,
-      claimedByConnectorId: connectorId,
-      claimedAt: status === "CLAIMED" ? new Date() : job.claimedAt,
-      claimExpiresAt: ["COMPLETED", "FAILED", "CANCELLED"].includes(status) 
-        ? null 
-        : new Date(Date.now() + 15 * 60 * 1000), // Refresh lease
-      currentPrintAttemptId: printAttemptId || job.currentPrintAttemptId,
-      lastSpoolerJobId: spoolerJobId || job.lastSpoolerJobId,
-      events: {
-        create: {
-          fromStatus: job.status,
-          toStatus: status,
-          note: notes || `Print job reported ${status.toLowerCase()} by connector ${connectorId}.`,
-          metadata: Object.fromEntries(
-            Object.entries({
-              printAttemptId,
-              spoolerJobId,
-              errorStage,
-              errorCode,
-            }).filter(([_, v]) => v !== undefined)
-          )
+    const printer = await deps.prisma.printer.findUnique({
+      where: {
+        organizationId_macAddress: {
+          organizationId,
+          macAddress: validated.macAddress,
         },
       },
-    },
-  });
+    });
 
-  logger.info(`JOB_EVENT_${status}`, {
-    jobId,
-    connectorId,
-    status,
-    printAttemptId,
-    spoolerJobId,
-    errorStage,
-    errorCode,
-  });
+    if (!printer) throw new Error("Printer not registered");
 
-  // If printer was associated, free it back to ONLINE if no other printing jobs
-  if (["COMPLETED", "FAILED", "CANCELLED"].includes(status) && job.printerId) {
-    const activeJobsOnPrinter = await prisma.printJob.count({
-      where: { 
-        printerId: job.printerId, 
-        status: { in: ["CLAIMED", "PROCESSING", "PRINT_SUBMITTED", "PRINTING"] } 
+    const activeJobCount = await deps.prisma.printJob.count({
+      where: {
+        organizationId,
+        printerId: printer.id,
+        status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
       },
     });
-    if (activeJobsOnPrinter === 0) {
-      await prisma.printer.update({
-        where: { id: job.printerId },
-        data: { status: "ONLINE" },
-      });
-    }
-  } else if (["CLAIMED", "PROCESSING", "PRINT_SUBMITTED", "PRINTING"].includes(status) && job.printerId) {
-    // Ensure printer is BUSY
-    await prisma.printer.update({
-      where: { id: job.printerId },
-      data: { status: "BUSY" },
+
+    const effectiveStatus = resolveEffectiveHeartbeatPrinterStatus({
+      reportedStatus: validated.status,
+      activeJobCount,
+    });
+
+    return deps.updatePrinterTelemetry(printer.id, {
+      ...validated,
+      status: effectiveStatus,
     });
   }
 
-  return updatedJob;
-}
+  async function getPendingJobsForPrinter(organizationId: string, macAddress: string) {
+    const printer = await deps.prisma.printer.findUnique({
+      where: {
+        organizationId_macAddress: {
+          organizationId,
+          macAddress,
+        },
+      },
+    });
 
-export async function claimPrintJob(
-  organizationId: string,
-  connectorId: string,
-  jobId: string,
-  claimedPrinterId?: string
-) {
-  logger.info("JOB_CLAIM_ATTEMPTED", { jobId, connectorId, organizationId, claimedPrinterId });
+    if (!printer) return [];
 
-  return await prisma.$transaction(async (tx) => {
-    const job = await tx.printJob.findFirst({
+    const jobs = await deps.prisma.printJob.findMany({
+      where: {
+        organizationId,
+        printerId: printer.id,
+        status: { in: ["RELEASED", "PRINTING"] },
+      },
+      include: { files: true, printer: true },
+      orderBy: { createdAt: "asc" },
+    });
+
+    const results: any[] = [];
+    for (const job of jobs) {
+      const built = await buildConnectorJobPayload(job);
+      if (built.eligible) results.push(built.payload);
+    }
+    return results;
+  }
+
+  async function getPendingJobsForOrganization(organizationId: string, connectorId?: string) {
+    const now = deps.now();
+
+    const jobs = await deps.prisma.printJob.findMany({
+      where: {
+        organizationId,
+        OR: [
+          // Released / waiting jobs ready for claim on unassigned printers or this terminal's printers
+          {
+            status: { in: ["RELEASED", "WAITING_FOR_PRINTER"] as const },
+            OR: [
+              { printerId: null },
+              {
+                printer: {
+                  organizationId,
+                  OR: [
+                    ...(connectorId ? [{ connectorId }] : []),
+                    { connectorId: null },
+                  ],
+                },
+              },
+            ],
+          },
+          // In-flight jobs owned by this connector (for reconnect/sync continuity)
+          ...(connectorId
+            ? [
+                {
+                  status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
+                  claimedByConnectorId: connectorId,
+                },
+              ]
+            : []),
+          // Recoverable pre-submission leases that expired without advancing past PROCESSING
+          {
+            status: { in: [...PRE_SUBMISSION_CLAIM_STATUSES] },
+            claimExpiresAt: { lt: now },
+            OR: [
+              { printerId: null },
+              {
+                printer: {
+                  organizationId,
+                  OR: [
+                    ...(connectorId ? [{ connectorId }] : []),
+                    { connectorId: null },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      include: {
+        files: true,
+        printer: true,
+      },
+      orderBy: { createdAt: "asc" },
+    });
+
+    const eligibleJobs: any[] = [];
+    for (const job of jobs) {
+      const built = await buildConnectorJobPayload(job);
+      if (built.eligible) {
+        deps.logger.info("JOB_DISCOVERED", {
+          jobId: job.id,
+          connectorId: connectorId ?? null,
+          printerId: job.printerId ?? null,
+          protocol: inferProtocolFromPrinter(job.printer),
+          transition: `${job.status} -> POLL_RETURNED`,
+          fileCount: built.payload.fileCount,
+        });
+        eligibleJobs.push(built.payload);
+      } else {
+        deps.logger.warn("JOB_DISCOVERY_EXCLUDED", {
+          jobId: job.id,
+          connectorId: connectorId ?? null,
+          printerId: job.printerId ?? null,
+          reason: built.reason,
+          organizationId,
+        });
+      }
+    }
+
+    return eligibleJobs;
+  }
+
+  async function updatePrintJobStatusFromConnector(
+    organizationId: string,
+    connectorId: string,
+    jobId: string,
+    status: ConnectorMutableStatus,
+    params?: {
+      notes?: string;
+      printAttemptId?: string;
+      spoolerJobId?: string;
+      errorStage?: string;
+      errorCode?: string;
+      completionConfidence?: CompletionConfidence | string;
+      idempotencyKey?: string;
+    }
+  ) {
+    const { notes, printAttemptId, spoolerJobId, errorStage, errorCode, completionConfidence, idempotencyKey } = params || {};
+    const canonicalErrorStage = normalizeErrorStage(errorStage);
+    const canonicalConfidence = normalizeCompletionConfidence(completionConfidence);
+    const now = deps.now();
+
+    return deps.prisma.$transaction(async (tx: any) => {
+      const job = await tx.printJob.findFirst({
+        where: { id: jobId, organizationId },
+        include: { printer: true, files: true },
+      });
+
+      if (!job) throw new Error("Job not found");
+
+      // Strict per-terminal ownership verification (shared org API key never authorizes another terminal).
+      if (job.claimedByConnectorId && job.claimedByConnectorId !== connectorId) {
+        deps.logger.warn("JOB_STATUS_REJECTED_LEASE_OWNER", {
+          jobId,
+          connectorId,
+          ownerConnectorId: job.claimedByConnectorId,
+          printerId: job.printerId ?? null,
+          protocol: inferProtocolFromPrinter(job.printer),
+          transition: `${job.status} -> ${status}`,
+        });
+        throw new Error("JOB_CLAIMED_BY_ANOTHER_CONNECTOR");
+      }
+
+      if (
+        !job.claimedByConnectorId &&
+        job.printerId &&
+        job.printer?.connectorId &&
+        job.printer.connectorId !== connectorId
+      ) {
+        throw new Error("CONNECTOR_NOT_ASSIGNED_TO_PRINTER");
+      }
+
+      const validation = validateConnectorStatusTransition(job.status, status);
+      if (!validation.valid) {
+        deps.logger.warn("INVALID_STATUS_TRANSITION_REJECTED", {
+          jobId,
+          connectorId,
+          printerId: job.printerId ?? null,
+          protocol: inferProtocolFromPrinter(job.printer),
+          transition: `${job.status} -> ${status}`,
+          code: validation.code,
+          reason: validation.reason,
+        });
+        throw new Error(`${validation.code}: ${validation.reason}`);
+      }
+
+      if (
+        (job.status === "PRINT_SUBMITTED" || job.status === "PRINTING") &&
+        printAttemptId &&
+        job.currentPrintAttemptId &&
+        printAttemptId !== job.currentPrintAttemptId
+      ) {
+        deps.logger.warn("CONCURRENT_PRINT_ATTEMPT_CONFLICT", {
+          jobId,
+          connectorId,
+          activeAttemptId: job.currentPrintAttemptId,
+          incomingAttemptId: printAttemptId,
+        });
+        throw new Error("CONCURRENT_PRINT_ATTEMPT_CONFLICT");
+      }
+
+      const isTerminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(status);
+
+      if (validation.idempotent) {
+        const refreshed = isTerminal
+          ? job
+          : await tx.printJob.update({
+              where: { id: jobId },
+              data: {
+                claimExpiresAt: new Date(now.getTime() + STATUS_LEASE_REFRESH_MS),
+              },
+              include: { files: true, printer: true },
+            });
+
+        deps.logger.info("JOB_STATUS_IDEMPOTENT", {
+          jobId,
+          connectorId,
+          printerId: job.printerId ?? null,
+          protocol: inferProtocolFromPrinter(job.printer),
+          transition: `${job.status} -> ${status}`,
+        });
+        return refreshed;
+      }
+
+      const compareResult = await tx.printJob.updateMany({
+        where: {
+          id: jobId,
+          organizationId,
+          status: job.status,
+          OR: [{ claimedByConnectorId: connectorId }, { claimedByConnectorId: null }],
+        },
+        data: {
+          status,
+          completedAt: isTerminal
+            ? completedAtForStatus(status, job.completedAt, now)
+            : undefined,
+          claimedByConnectorId: connectorId,
+          claimedAt: status === "CLAIMED" ? now : job.claimedAt ?? now,
+          claimExpiresAt: isTerminal
+            ? null
+            : new Date(now.getTime() + STATUS_LEASE_REFRESH_MS),
+          currentPrintAttemptId: printAttemptId || job.currentPrintAttemptId,
+          lastSpoolerJobId: spoolerJobId || job.lastSpoolerJobId,
+        },
+      });
+
+      if (compareResult.count === 0) {
+        throw new Error("CONCURRENT_STATUS_CONFLICT");
+      }
+
+      await tx.printJobEvent.create({
+        data: {
+          printJobId: jobId,
+          fromStatus: job.status,
+          toStatus: status,
+          note:
+            notes ||
+            `Print job reported ${status.toLowerCase()} by connector ${connectorId}.`,
+          metadata: Object.fromEntries(
+            Object.entries({
+              connectorId,
+              printerId: job.printerId ?? undefined,
+              protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+              transition: `${job.status} -> ${status}`,
+              printAttemptId,
+              spoolerJobId,
+              errorStage: canonicalErrorStage ?? errorStage,
+              errorCode,
+              completionConfidence: canonicalConfidence,
+              idempotencyKey,
+            }).filter(([_, v]) => v !== undefined)
+          ),
+        },
+      });
+
+      await syncPrinterBusyStatus(tx, organizationId, job.printerId);
+
+      const updatedJob = await tx.printJob.findFirst({
+        where: { id: jobId, organizationId },
+        include: { files: true, printer: true },
+      });
+
+      deps.logger.info(`JOB_EVENT_${status}`, {
+        jobId,
+        connectorId,
+        printerId: job.printerId ?? null,
+        protocol: inferProtocolFromPrinter(job.printer),
+        transition: `${job.status} -> ${status}`,
+        printAttemptId,
+        spoolerJobId,
+        errorStage: canonicalErrorStage ?? errorStage,
+        errorCode,
+        completionConfidence: canonicalConfidence,
+      });
+
+      return updatedJob;
+    });
+  }
+
+  async function claimPrintJob(
+    organizationId: string,
+    connectorId: string,
+    jobId: string,
+    claimedPrinterId?: string
+  ) {
+    const now = deps.now();
+
+    return deps.prisma.$transaction(async (tx: any) => {
+      const job = await tx.printJob.findFirst({
+        where: { id: jobId, organizationId },
+        include: { printer: true, files: true },
+      });
+
+      if (!job) {
+        deps.logger.error("JOB_CLAIM_REJECTED", {
+          jobId,
+          connectorId,
+          organizationId,
+          reason: "JOB_NOT_FOUND",
+        });
+        throw new Error("Job not found");
+      }
+
+      if (!job.files?.length || job.files.some((f: any) => !f.storageKey || !f.checksumSha256 || !f.storageVerifiedAt)) {
+        throw new Error("BINARY_MISSING: Cannot claim job without verified binary files.");
+      }
+
+      const decision = evaluateClaimDecision(job, connectorId, now);
+
+      if (decision.action === "REJECT_ALREADY_CLAIMED") {
+        deps.logger.warn("JOB_CLAIM_REJECTED", {
+          jobId,
+          connectorId,
+          printerId: job.printerId ?? null,
+          protocol: inferProtocolFromPrinter(job.printer),
+          transition: `${job.status} -> REJECTED_409`,
+          reason: "JOB_ALREADY_CLAIMED",
+          currentClaimant: job.claimedByConnectorId,
+        });
+        throw new Error("JOB_ALREADY_CLAIMED");
+      }
+
+      if (decision.action === "REJECT_TERMINAL") {
+        throw new Error(`JOB_TERMINAL_STATE: Job is already ${job.status}`);
+      }
+
+      if (decision.action === "REJECT_REQUIRES_RECOVERY") {
+        throw new Error(`JOB_REQUIRES_MANUAL_RECOVERY: Job in ${job.status} requires explicit recovery.`);
+      }
+
+      if (decision.action === "REJECT_NOT_RELEASED") {
+        throw new Error(`JOB_NOT_RELEASED: Job status ${job.status} is not eligible for claim.`);
+      }
+
+      // Resolve and validate printer ownership strictly per terminal.
+      let assignedPrinterId: string | null = job.printerId || null;
+      let resolvedPrinterObj = job.printer ?? null;
+
+      if (job.printerId && job.printer) {
+        if (job.printer.organizationId !== organizationId) {
+          throw new Error("PRINTER_NOT_IN_ORGANIZATION");
+        }
+        if (job.printer.connectorId && job.printer.connectorId !== connectorId) {
+          throw new Error("CONNECTOR_NOT_ASSIGNED_TO_PRINTER");
+        }
+        if (!job.printer.connectorId) {
+          await tx.printer.update({
+            where: { id: job.printer.id },
+            data: { connectorId, lastSeenAt: now },
+          });
+        }
+      }
+
+      if (!assignedPrinterId && claimedPrinterId) {
+        const requestedPrinter = await tx.printer.findFirst({
+          where: {
+            id: claimedPrinterId,
+            organizationId,
+            deletedAt: null,
+            OR: [{ connectorId }, { connectorId: null }],
+          },
+        });
+        if (requestedPrinter) {
+          if (!requestedPrinter.connectorId) {
+            await tx.printer.update({
+              where: { id: requestedPrinter.id },
+              data: { connectorId, lastSeenAt: now },
+            });
+          }
+          assignedPrinterId = requestedPrinter.id;
+          resolvedPrinterObj = requestedPrinter;
+        }
+      }
+
+      if (!assignedPrinterId) {
+        const candidatePrinter = await tx.printer.findFirst({
+          where: {
+            organizationId,
+            deletedAt: null,
+            OR: [{ connectorId }, { connectorId: null }],
+          },
+          orderBy: [{ status: "asc" }, { isDefault: "desc" }, { lastSeenAt: "desc" }],
+        });
+        if (candidatePrinter) {
+          assignedPrinterId = candidatePrinter.id;
+          resolvedPrinterObj = candidatePrinter;
+        }
+      }
+
+      // Idempotent same-connector claim: refresh lease, NEVER regress advanced status back to CLAIMED.
+      if (decision.action === "IDEMPOTENT_SAME_CONNECTOR") {
+        const refreshedExpiresAt = new Date(now.getTime() + CLAIM_LEASE_MS);
+        await tx.printJob.update({
+          where: { id: jobId },
+          data: {
+            claimExpiresAt: refreshedExpiresAt,
+            ...(assignedPrinterId && !job.printerId ? { printerId: assignedPrinterId } : {}),
+          },
+        });
+
+        await syncPrinterBusyStatus(tx, organizationId, assignedPrinterId);
+
+        const unchanged = await tx.printJob.findFirst({
+          where: { id: jobId, organizationId },
+          include: { files: true, printer: true },
+        });
+
+        deps.logger.info("JOB_CLAIM_IDEMPOTENT", {
+          jobId,
+          connectorId,
+          printerId: assignedPrinterId,
+          protocol: inferProtocolFromPrinter(resolvedPrinterObj),
+          transition: `${job.status} -> ${job.status}`,
+          fileCount: unchanged?.files?.length ?? 0,
+        });
+
+        const built = await buildConnectorJobPayload(unchanged);
+        return built.eligible ? built.payload : unchanged;
+      }
+
+      // Fresh claim or expired pre-submission lease takeover using atomic CAS updateMany.
+      const expiresAt = new Date(now.getTime() + CLAIM_LEASE_MS);
+      const token = randomBytes(16).toString("hex");
+
+      const casResult = await tx.printJob.updateMany({
+        where: {
+          id: jobId,
+          organizationId,
+          OR: [
+            { status: { in: ["RELEASED", "WAITING_FOR_PRINTER"] } },
+            {
+              status: { in: [...PRE_SUBMISSION_CLAIM_STATUSES] },
+              OR: [{ claimedByConnectorId: null }, { claimExpiresAt: { lt: now } }],
+            },
+          ],
+        },
+        data: {
+          status: "CLAIMED",
+          printerId: assignedPrinterId,
+          claimedByConnectorId: connectorId,
+          claimedAt: now,
+          claimExpiresAt: expiresAt,
+          claimToken: token,
+        },
+      });
+
+      if (casResult.count === 0) {
+        deps.logger.warn("JOB_CLAIM_CAS_LOST", {
+          jobId,
+          connectorId,
+          printerId: assignedPrinterId,
+          protocol: inferProtocolFromPrinter(resolvedPrinterObj),
+          transition: `${job.status} -> REJECTED_409_RACE`,
+        });
+        throw new Error("JOB_ALREADY_CLAIMED");
+      }
+
+      const eventNote =
+        decision.action === "TAKEOVER_EXPIRED_LEASE"
+          ? `Recovered expired lease from connector ${decision.previousConnectorId}; atomically claimed by connector ${connectorId}.`
+          : `Job atomically claimed by connector ${connectorId} on printer ${assignedPrinterId ?? "unassigned"}.`;
+
+      await tx.printJobEvent.create({
+        data: {
+          printJobId: jobId,
+          fromStatus: job.status,
+          toStatus: "CLAIMED",
+          note: eventNote,
+          metadata: {
+            connectorId,
+            printerId: assignedPrinterId,
+            protocol: inferProtocolFromPrinter(resolvedPrinterObj),
+            transition: `${job.status} -> CLAIMED`,
+            leaseTakeover: decision.action === "TAKEOVER_EXPIRED_LEASE",
+          },
+        },
+      });
+
+      await syncPrinterBusyStatus(tx, organizationId, assignedPrinterId);
+
+      const updatedJob = await tx.printJob.findFirst({
+        where: { id: jobId, organizationId },
+        include: { files: true, printer: true },
+      });
+
+      deps.logger.info("JOB_CLAIMED_SUCCESS", {
+        jobId,
+        connectorId,
+        organizationId,
+        printerId: assignedPrinterId,
+        protocol: inferProtocolFromPrinter(resolvedPrinterObj),
+        transition: `${job.status} -> CLAIMED`,
+        fileCount: updatedJob?.files?.length ?? 0,
+      });
+
+      const built = await buildConnectorJobPayload(updatedJob);
+      return built.eligible ? built.payload : updatedJob;
+    });
+  }
+
+  async function recordJobEvent(
+    organizationId: string,
+    connectorId: string,
+    jobId: string,
+    event: string,
+    metadata?: Record<string, any>,
+    note?: string
+  ) {
+    const job = await deps.prisma.printJob.findFirst({
       where: { id: jobId, organizationId },
       include: { printer: true },
     });
 
-    if (!job) {
-      logger.error("JOB_CLAIM_REJECTED", { jobId, connectorId, organizationId, reason: "JOB_NOT_FOUND" });
-      throw new Error("Job not found");
+    if (!job) throw new Error("Job not found");
+    if (job.claimedByConnectorId && job.claimedByConnectorId !== connectorId) {
+      throw new Error("JOB_CLAIMED_BY_ANOTHER_CONNECTOR");
     }
 
-    let assignedPrinterId: string | null = job.printerId || null;
-
-    // 1. If employee already selected a printer for this job (job.printerId is set)
-    if (job.printerId && job.printer) {
-      if (job.printer.organizationId !== organizationId) {
-        throw new Error("PRINTER_NOT_IN_ORGANIZATION");
-      }
-
-      // If printer belongs to organization but connectorId is null, link it to this claiming connector
-      if (!job.printer.connectorId) {
-        await tx.printer.update({
-          where: { id: job.printer.id },
-          data: { connectorId, status: "ONLINE", lastSeenAt: new Date() },
+    const idempotencyKey = typeof metadata?.idempotencyKey === "string" ? metadata.idempotencyKey.trim() : undefined;
+    if (idempotencyKey && typeof deps.prisma.printJobEvent.findMany === "function") {
+      const priorEvents = await deps.prisma.printJobEvent.findMany({ where: { printJobId: jobId } });
+      const duplicate = priorEvents.find(
+        (ev: any) =>
+          ev?.metadata?.idempotencyKey === idempotencyKey &&
+          ev?.metadata?.connectorId === connectorId &&
+          ev?.metadata?.eventType === event
+      );
+      if (duplicate) {
+        deps.logger.info(`JOB_TRACE_${event}_IDEMPOTENT`, {
+          jobId,
+          connectorId,
+          idempotencyKey,
         });
-        job.printer.connectorId = connectorId;
-      } else if (job.printer.connectorId !== connectorId) {
-        const existingPrinterConnector = await tx.connector.findUnique({
-          where: { id: job.printer.connectorId },
-        });
-        const claimingConnector = await tx.connector.findUnique({
-          where: { id: connectorId },
-        });
-
-        const isSameTerminal =
-          existingPrinterConnector &&
-          claimingConnector &&
-          existingPrinterConnector.apiKeyId &&
-          existingPrinterConnector.apiKeyId === claimingConnector.apiKeyId;
-
-        if (isSameTerminal) {
-          await tx.printer.update({
-            where: { id: job.printer.id },
-            data: { connectorId, status: "ONLINE", lastSeenAt: new Date() },
-          });
-          job.printer.connectorId = connectorId;
-        } else {
-          throw new Error("CONNECTOR_NOT_ASSIGNED_TO_PRINTER");
-        }
-      }
-      assignedPrinterId = job.printer.id;
-    } else if (claimedPrinterId) {
-      // 2. Connector explicitly requested to print to a specific printer
-      const requestedPrinter = await tx.printer.findFirst({
-        where: {
-          id: claimedPrinterId,
-          organizationId,
-          deletedAt: null,
-          OR: [{ connectorId }, { connectorId: null }],
-        },
-      });
-      if (requestedPrinter) {
-        if (!requestedPrinter.connectorId) {
-          await tx.printer.update({
-            where: { id: requestedPrinter.id },
-            data: { connectorId, status: "ONLINE", lastSeenAt: new Date() },
-          });
-        }
-        assignedPrinterId = requestedPrinter.id;
+        return duplicate;
       }
     }
 
-    // 3. If job still has no printer assigned, perform auto-assignment or preserve unassigned for cloud delivery
-    if (!assignedPrinterId) {
-      const candidatePrinter = await tx.printer.findFirst({
-        where: {
-          organizationId,
-          deletedAt: null,
-          OR: [
-            { connectorId },
-            { connectorId: null }
-          ]
-        },
-        orderBy: [
-          { status: "asc" }, // Prefer ONLINE if one exists
-          { isDefault: "desc" },
-          { lastSeenAt: "desc" }
-        ],
-      });
-      // Allow connector to claim and download even if physical printer is offline
-      assignedPrinterId = candidatePrinter?.id || null;
-    }
+    const normalizedMeta = {
+      ...metadata,
+      ...(metadata?.errorStage ? { errorStage: normalizeErrorStage(metadata.errorStage) ?? metadata.errorStage } : {}),
+      ...(metadata?.completionConfidence
+        ? { completionConfidence: normalizeCompletionConfidence(metadata.completionConfidence) ?? metadata.completionConfidence }
+        : {}),
+    };
 
-    const isClaimable = ["RELEASED", "WAITING_FOR_PRINTER"].includes(job.status) || 
-                       (job.claimExpiresAt && job.claimExpiresAt < new Date());
-    
-    if (!isClaimable && job.claimedByConnectorId !== connectorId) {
-      logger.error("JOB_CLAIM_REJECTED", { 
-        jobId, 
-        connectorId, 
-        organizationId, 
-        reason: "JOB_ALREADY_CLAIMED",
-        currentClaimant: job.claimedByConnectorId,
-        expiresAt: job.claimExpiresAt
-      });
-      throw new Error("JOB_ALREADY_CLAIMED");
-    }
-
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
-    const token = randomBytes(16).toString("hex");
-
-    const updatedJob = await tx.printJob.update({
-      where: { id: jobId },
+    const createdEvent = await deps.prisma.printJobEvent.create({
       data: {
-        status: "CLAIMED",
-        printerId: assignedPrinterId,
-        claimedByConnectorId: connectorId,
-        claimedAt: now,
-        claimExpiresAt: expiresAt,
-        claimToken: token,
-        events: {
-          create: {
-            fromStatus: job.status,
-            toStatus: "CLAIMED",
-            note: `Job atomically claimed by connector ${connectorId} on printer ${assignedPrinterId}.`,
-          }
-        }
+        printJobId: jobId,
+        toStatus: job.status,
+        note: note || `Connector event: ${event}`,
+        metadata: Object.fromEntries(
+          Object.entries({
+            ...normalizedMeta,
+            connectorId,
+            printerId: job.printerId ?? undefined,
+            protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+            eventType: event,
+          }).filter(([_, v]) => v !== undefined)
+        ),
       },
-      include: { files: true, printer: true }
     });
 
-    logger.info("JOB_CLAIMED_SUCCESS", {
+    deps.logger.info(`JOB_TRACE_${event}`, {
       jobId,
       connectorId,
-      organizationId,
-      printerId: assignedPrinterId,
-      status: "CLAIMED"
+      printerId: job.printerId ?? null,
+      protocol: inferProtocolFromPrinter(job.printer),
+      transition: `${job.status} -> ${job.status}`,
     });
 
-    logger.info("JOB_CLAIMED", { 
-      jobId: updatedJob.id, 
-      connectorId, 
-      organizationId,
-      expiresAt 
+    return createdEvent;
+  }
+
+  /**
+   * Safely recovers expired leases:
+   * - Pre-submission claims (CLAIMED/PROCESSING) roll back to RELEASED/WAITING_FOR_PRINTER so another healthy terminal can process them.
+   * - Post-submission in-flight jobs (PRINT_SUBMITTED/PRINTING) move to STUCK for explicit verification without duplicate auto-reprint.
+   */
+  async function recoverExpiredJobLeases(organizationId: string) {
+    const now = deps.now();
+    const expiredJobs = await deps.prisma.printJob.findMany({
+      where: {
+        organizationId,
+        status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
+        claimExpiresAt: { lt: now },
+      },
+      include: { printer: true },
     });
 
-    return updatedJob;
-  });
-}
+    const recovered: any[] = [];
+    const movedToStuck: any[] = [];
 
-export async function recordJobEvent(
-  organizationId: string,
-  connectorId: string,
-  jobId: string,
-  event: string,
-  metadata?: Record<string, any>,
-  note?: string
-) {
-  const job = await prisma.printJob.findFirst({
-    where: { id: jobId, organizationId },
-  });
+    for (const job of expiredJobs) {
+      if ((PRE_SUBMISSION_CLAIM_STATUSES as readonly string[]).includes(job.status)) {
+        const printerOnline = job.printer?.status === "ONLINE" || job.printer?.status === "BUSY";
+        const targetStatus = job.printerId && !printerOnline ? "WAITING_FOR_PRINTER" : "RELEASED";
 
-  if (!job) throw new Error("Job not found");
+        const updated = await deps.prisma.$transaction(async (tx: any) => {
+          const res = await tx.printJob.updateMany({
+            where: {
+              id: job.id,
+              organizationId,
+              status: job.status,
+              claimExpiresAt: { lt: now },
+            },
+            data: {
+              status: targetStatus,
+              claimedByConnectorId: null,
+              claimedAt: null,
+              claimExpiresAt: null,
+              claimToken: null,
+            },
+          });
+          if (res.count === 0) return null;
 
-  const createdEvent = await prisma.printJobEvent.create({
-    data: {
-      printJobId: jobId,
-      toStatus: job.status, // Event doesn't change status
-      note: note || `Connector event: ${event}`,
-      metadata: Object.fromEntries(
-        Object.entries({
-          ...metadata,
-          connectorId,
-          eventType: event,
-        }).filter(([_, v]) => v !== undefined)
-      ),
-    },
-  });
+          await tx.printJobEvent.create({
+            data: {
+              printJobId: job.id,
+              fromStatus: job.status,
+              toStatus: targetStatus,
+              note: `Lease expired before print submission (previous claimant: ${job.claimedByConnectorId ?? "none"}). Safely recovered to ${targetStatus}.`,
+              metadata: {
+                connectorId: job.claimedByConnectorId ?? undefined,
+                printerId: job.printerId ?? undefined,
+                protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+                transition: `${job.status} -> ${targetStatus}`,
+                recoveryType: "LEASE_EXPIRY",
+              },
+            },
+          });
 
-  logger.info(`JOB_TRACE_${event}`, {
-    jobId,
-    connectorId,
-    event,
-    ...metadata,
-  });
+          await syncPrinterBusyStatus(tx, organizationId, job.printerId);
+          return tx.printJob.findFirst({ where: { id: job.id } });
+        });
 
-  return createdEvent;
-}
+        if (updated) {
+          deps.logger.warn("LEASE_EXPIRED_RECOVERED", {
+            jobId: job.id,
+            connectorId: job.claimedByConnectorId ?? null,
+            printerId: job.printerId ?? null,
+            protocol: inferProtocolFromPrinter(job.printer),
+            transition: `${job.status} -> ${targetStatus}`,
+          });
+          recovered.push(updated);
+        }
+      } else if ((POST_SUBMISSION_INFLIGHT_STATUSES as readonly string[]).includes(job.status)) {
+        const updated = await deps.prisma.$transaction(async (tx: any) => {
+          const res = await tx.printJob.updateMany({
+            where: {
+              id: job.id,
+              organizationId,
+              status: job.status,
+              claimExpiresAt: { lt: now },
+            },
+            data: {
+              status: "STUCK",
+            },
+          });
+          if (res.count === 0) return null;
 
-export async function detectStuckJobs(organizationId: string) {
-  const now = new Date();
-  const stuckThreshold = new Date(now.getTime() - 30 * 60 * 1000); // 30 mins
+          await tx.printJobEvent.create({
+            data: {
+              printJobId: job.id,
+              fromStatus: job.status,
+              toStatus: "STUCK",
+              note: `Post-submission print lease expired (claimant: ${job.claimedByConnectorId ?? "none"}). Moved to STUCK to prevent duplicate physical printing.`,
+              metadata: {
+                connectorId: job.claimedByConnectorId ?? undefined,
+                printerId: job.printerId ?? undefined,
+                protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+                transition: `${job.status} -> STUCK`,
+                recoveryType: "POST_SUBMISSION_LEASE_EXPIRY",
+              },
+            },
+          });
 
-  const stuckJobs = await prisma.printJob.findMany({
-    where: {
-      organizationId,
-      status: { in: ["CLAIMED", "PROCESSING", "PRINT_SUBMITTED", "PRINTING"] },
-      OR: [
-        { claimExpiresAt: { lt: now } },
-        { updatedAt: { lt: stuckThreshold } }
-      ]
-    }
-  });
+          await syncPrinterBusyStatus(tx, organizationId, job.printerId);
+          return tx.printJob.findFirst({ where: { id: job.id } });
+        });
 
-  if (stuckJobs.length === 0) return [];
-
-  const results = await Promise.all(stuckJobs.map(async (job) => {
-    // If it's just an expired claim, we might want to move it to STUCK for manual intervention
-    // instead of automatically re-releasing it, as per instructions.
-    return prisma.printJob.update({
-      where: { id: job.id },
-      data: {
-        status: "STUCK",
-        events: {
-          create: {
-            fromStatus: job.status,
-            toStatus: "STUCK",
-            note: `Job detected as stuck. Claim expired or no updates for 30 mins. Manual intervention required.`,
-          }
+        if (updated) {
+          deps.logger.warn("POST_SUBMISSION_JOB_STUCK", {
+            jobId: job.id,
+            connectorId: job.claimedByConnectorId ?? null,
+            printerId: job.printerId ?? null,
+            protocol: inferProtocolFromPrinter(job.printer),
+            transition: `${job.status} -> STUCK`,
+          });
+          movedToStuck.push(updated);
         }
       }
-    });
-  }));
+    }
 
-  return results;
+    return { recovered, movedToStuck };
+  }
+
+  async function detectStuckJobs(organizationId: string) {
+    const now = deps.now();
+    const stuckThreshold = new Date(now.getTime() - 30 * 60 * 1000);
+
+    const leaseResult = await recoverExpiredJobLeases(organizationId);
+
+    const stalledJobs = await deps.prisma.printJob.findMany({
+      where: {
+        organizationId,
+        status: { in: [...ACTIVE_INFLIGHT_JOB_STATUSES] },
+        updatedAt: { lt: stuckThreshold },
+      },
+      include: { printer: true },
+    });
+
+    const newlyStuck: any[] = [];
+    for (const job of stalledJobs) {
+      const updated = await deps.prisma.$transaction(async (tx: any) => {
+        const res = await tx.printJob.updateMany({
+          where: { id: job.id, organizationId, status: job.status },
+          data: { status: "STUCK" },
+        });
+        if (res.count === 0) return null;
+
+        await tx.printJobEvent.create({
+          data: {
+            printJobId: job.id,
+            fromStatus: job.status,
+            toStatus: "STUCK",
+            note: `Job detected as stuck after 30 minutes without updates. Explicit recovery required.`,
+            metadata: {
+              connectorId: job.claimedByConnectorId ?? undefined,
+              printerId: job.printerId ?? undefined,
+              protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+              transition: `${job.status} -> STUCK`,
+            },
+          },
+        });
+
+        await syncPrinterBusyStatus(tx, organizationId, job.printerId);
+        return tx.printJob.findFirst({ where: { id: job.id } });
+      });
+
+      if (updated) newlyStuck.push(updated);
+    }
+
+    return [...leaseResult.movedToStuck, ...newlyStuck];
+  }
+
+  async function recoverPrintJob(
+    organizationId: string,
+    jobId: string,
+    params: {
+      targetStatus: RecoveryTargetStatus;
+      reason: string;
+      actorUserId?: string;
+    }
+  ) {
+    const reason = params.reason?.trim();
+    if (!reason) {
+      throw new Error("RECOVERY_REASON_REQUIRED");
+    }
+
+    const now = deps.now();
+
+    return deps.prisma.$transaction(async (tx: any) => {
+      const job = await tx.printJob.findFirst({
+        where: { id: jobId, organizationId },
+        include: { printer: true, files: true },
+      });
+
+      if (!job) throw new Error("Job not found");
+
+      if (!canRecoverPrintJob(job.status, params.targetStatus)) {
+        throw new Error(
+          `INVALID_RECOVERY_TRANSITION: Cannot recover job from ${job.status} to ${params.targetStatus}`
+        );
+      }
+
+      const resetsClaim =
+        params.targetStatus === "RELEASED" || params.targetStatus === "WAITING_FOR_PRINTER";
+      const isTerminal = params.targetStatus === "COMPLETED" || params.targetStatus === "FAILED";
+
+      const updated = await tx.printJob.update({
+        where: { id: jobId },
+        data: {
+          status: params.targetStatus,
+          ...(resetsClaim
+            ? {
+                claimedByConnectorId: null,
+                claimedAt: null,
+                claimExpiresAt: null,
+                claimToken: null,
+              }
+            : {
+                claimExpiresAt: null,
+              }),
+          completedAt: isTerminal
+            ? completedAtForStatus(params.targetStatus, job.completedAt, now)
+            : null,
+        },
+        include: { files: true, printer: true },
+      });
+
+      await tx.printJobEvent.create({
+        data: {
+          printJobId: jobId,
+          actorUserId: params.actorUserId ?? null,
+          fromStatus: job.status,
+          toStatus: params.targetStatus,
+          note: `Explicit job recovery: ${reason}`,
+          metadata: {
+            connectorId: job.claimedByConnectorId ?? undefined,
+            printerId: job.printerId ?? undefined,
+            protocol: inferProtocolFromPrinter(job.printer) ?? undefined,
+            transition: `${job.status} -> ${params.targetStatus}`,
+            explicitRecovery: true,
+          },
+        },
+      });
+
+      await syncPrinterBusyStatus(tx, organizationId, job.printerId);
+
+      deps.logger.info("JOB_EXPLICIT_RECOVERY", {
+        jobId,
+        connectorId: job.claimedByConnectorId ?? null,
+        printerId: job.printerId ?? null,
+        protocol: inferProtocolFromPrinter(job.printer),
+        transition: `${job.status} -> ${params.targetStatus}`,
+        actorUserId: params.actorUserId ?? null,
+      });
+
+      return updated;
+    });
+  }
+
+  return {
+    resolveConnectorTerminal,
+    verifyOrganizationApiKey,
+    createOrganizationApiKey,
+    registerPrinter,
+    processCompositeHeartbeat,
+    printerHeartbeat,
+    getPendingJobsForPrinter,
+    getPendingJobsForOrganization,
+    updatePrintJobStatusFromConnector,
+    claimPrintJob,
+    recordJobEvent,
+    recoverExpiredJobLeases,
+    detectStuckJobs,
+    recoverPrintJob,
+  };
 }
+
+const defaultService = createConnectorService();
+
+export const resolveConnectorForApiRequest = defaultService.resolveConnectorTerminal;
+export const verifyOrganizationApiKey = defaultService.verifyOrganizationApiKey;
+export const createOrganizationApiKey = defaultService.createOrganizationApiKey;
+export const registerPrinter = defaultService.registerPrinter;
+export const processCompositeHeartbeat = defaultService.processCompositeHeartbeat;
+export const printerHeartbeat = defaultService.printerHeartbeat;
+export const getPendingJobsForPrinter = defaultService.getPendingJobsForPrinter;
+export const getPendingJobsForOrganization = defaultService.getPendingJobsForOrganization;
+export const updatePrintJobStatusFromConnector = defaultService.updatePrintJobStatusFromConnector;
+export const claimPrintJob = defaultService.claimPrintJob;
+export const recordJobEvent = defaultService.recordJobEvent;
+export const recoverExpiredJobLeases = defaultService.recoverExpiredJobLeases;
+export const detectStuckJobs = defaultService.detectStuckJobs;
+export const recoverPrintJob = defaultService.recoverPrintJob;

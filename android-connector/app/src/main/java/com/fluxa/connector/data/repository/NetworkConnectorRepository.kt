@@ -8,12 +8,15 @@ import com.fluxa.connector.data.download.FileDownloader
 
 import com.fluxa.connector.data.printer.AndroidPrinterDiscoveryRepository
 import com.fluxa.connector.data.printer.CompositePrinterEngine
+import com.fluxa.connector.data.spool.LocalJobStateStore
 import com.fluxa.connector.data.spool.LocalSpoolStorage
 import com.fluxa.connector.data.storage.SecureStorage
 import com.fluxa.connector.domain.model.*
 import com.fluxa.connector.domain.printer.*
 import com.fluxa.connector.domain.repository.ConnectorRepository
 import com.fluxa.connector.domain.spool.SpoolStorage
+import com.fluxa.connector.service.ConnectorForegroundService
+import com.fluxa.connector.util.DiagnosticLogger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +38,8 @@ class NetworkConnectorRepository(
     private val printerEngine: PrinterPrintRepository = CompositePrinterEngine(context),
     private val printerDiscovery: PrinterDiscoveryRepository = AndroidPrinterDiscoveryRepository(context),
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
-    private val isForegroundPrintUiAvailable: () -> Boolean = { true }
+    private val isForegroundPrintUiAvailable: () -> Boolean = { true },
+    private val jobStateStore: LocalJobStateStore = LocalJobStateStore(context)
 ) : ConnectorRepository {
     companion object {
         internal fun toPrinterHeartbeatDto(device: PrinterDeviceItem): PrinterHeartbeatDto {
@@ -77,8 +81,11 @@ class NetworkConnectorRepository(
     private var downloader: FileDownloader
     private val jobMutexes = ConcurrentHashMap<String, Mutex>()
     private val printMutexes = ConcurrentHashMap<String, Mutex>()
+    private val syncMutex = Mutex()
     private val pendingForegroundUiJobs = ConcurrentHashMap.newKeySet<String>()
     private val loggedUnavailableJobs = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var lastSyncCompletedAtMs: Long = 0L
 
     private val _connectionStatus = MutableStateFlow(
         if (storage.isPaired()) ConnectionStatus.CONNECTED else ConnectionStatus.UNPAIRED
@@ -125,32 +132,33 @@ class NetworkConnectorRepository(
             terminalIdProvider = { storage.connectorId }
         )
 
-        // Observe printer discovery stream & auto-print queued WAITING_FOR_PRINTER jobs when printer connects
+        // Purge abandoned temp files on cold start & observe printer discovery updates for waiting jobs
+        scope.launch {
+            runCatching { spoolStorage.purgeOrphanTempFiles() }
+        }
         scope.launch {
             printerDiscovery.discoveredPrinters.collect { list ->
                 _printers.value = list
-                val hasOnline = list.any { it.status == PrinterStatus.ONLINE } || _useSystemPrintService.value
-                if (hasOnline) {
-                    val waitingJobs = _jobs.value.filter {
-                        (it.state == JobState.WAITING_FOR_PRINTER || it.state == JobState.READY) &&
+                val waitingJobs = _jobs.value.filter {
+                    (it.state == JobState.WAITING_FOR_PRINTER || it.state == JobState.READY) &&
                         it.isFileAvailable &&
+                        !jobStateStore.shouldPreventAutoReprint(it.id) &&
                         (it.id !in pendingForegroundUiJobs || isForegroundPrintUiAvailable())
-                    }
-                    for (job in waitingJobs) {
-                        val path = job.localSpoolPath
-                        if (!path.isNullOrBlank()) {
-                            val file = File(path)
-                            if (file.exists() && file.length() > 0) {
-                                pendingForegroundUiJobs.remove(job.id)
-                                scope.launch {
-                                    addLog(
-                                        LogLevel.INFO,
-                                        "Print",
-                                        "Printer online detected. Auto-dispatching job '${job.title}' (${job.id}) from verified local spool."
-                                    )
-                                    executePhysicalPrint(job.id, file)
-                                }
-                            }
+                }
+                for (job in waitingJobs) {
+                    val outcome = resolveTargetPrinterForJob(job)
+                    if (outcome is PrinterSelectionOutcome.Selected) {
+                        pendingForegroundUiJobs.remove(job.id)
+                        scope.launch {
+                            addLog(
+                                LogLevel.INFO,
+                                "Print",
+                                "Printer '${outcome.printer.name}' ready. Auto-dispatching job '${job.title}' (${job.id}) from verified local spool.",
+                                jobId = job.id,
+                                printerId = outcome.printer.id,
+                                transport = outcome.printer.connectionType.name
+                            )
+                            executePhysicalPrint(job.id)
                         }
                     }
                 }
@@ -200,6 +208,7 @@ class NetworkConnectorRepository(
                         "Auth",
                         "Terminal paired with organization: '$orgName' (${body.organizationId})"
                     )
+                    runCatching { ConnectorForegroundService.startOrSchedule(context) }
 
                     // Immediate cloud sync
                     syncCloudNow()
@@ -223,9 +232,11 @@ class NetworkConnectorRepository(
         storage.clearCredentials()
         _connectionStatus.value = ConnectionStatus.UNPAIRED
         _jobs.value = emptyList()
+        jobStateStore.clearAll()
         spoolStorage.clearAllSpool()
+        runCatching { ConnectorForegroundService.stop(context) }
         updateSpoolTelemetry()
-        addLog(LogLevel.WARN, "Auth", "Terminal credentials and local spool cleared.")
+        addLog(LogLevel.WARN, "Auth", "Terminal credentials, journal, and local spool cleared.")
         return Result.success(Unit)
     }
 
@@ -279,91 +290,113 @@ class NetworkConnectorRepository(
         }
     }
 
+    private fun systemFallbackPrinter(): PrinterDeviceItem = PrinterDeviceItem(
+        id = "android_print_service_fallback",
+        name = "Android Print Service (System Driver)",
+        brand = "Android",
+        model = "Play Store Print Plugin",
+        connectionType = PrinterConnectionType.USB_OTG,
+        status = PrinterStatus.ONLINE,
+        macAddress = "android-print-manager",
+        protocol = PrinterProtocol.PRINT_SERVICE,
+        isDefault = true,
+        readinessState = PrinterReadinessState.READY
+    )
+
     private fun resolveTargetPrinter(preferredName: String?): PrinterDeviceItem? {
-        selectPrinter(preferredName, _printers.value)?.let { return it }
-        if (_useSystemPrintService.value) {
-            return PrinterDeviceItem(
-                id = "android_print_service_fallback",
-                name = "Android Print Service (System Driver)",
-                brand = "Android",
-                model = "Play Store Print Plugin",
-                connectionType = PrinterConnectionType.USB_OTG,
-                status = PrinterStatus.ONLINE,
-                macAddress = "android-print-manager",
-                protocol = PrinterProtocol.PRINT_SERVICE,
-                isDefault = true
-            )
-        }
+        val outcome = selectTargetPrinter(preferredName = preferredName, printers = _printers.value)
+        if (outcome is PrinterSelectionOutcome.Selected) return outcome.printer
+        if (_useSystemPrintService.value) return systemFallbackPrinter()
         return null
+    }
+
+    private fun resolveTargetPrinterForJob(job: PrintJobItem): PrinterSelectionOutcome {
+        val direct = selectTargetPrinter(
+            targetPrinterId = job.targetPrinterId,
+            preferredName = job.printerName,
+            printers = _printers.value
+        )
+        if (direct is PrinterSelectionOutcome.Selected) return direct
+        if (_useSystemPrintService.value) {
+            return PrinterSelectionOutcome.Selected(systemFallbackPrinter())
+        }
+        return direct
     }
 
     override suspend fun syncCloudNow(): Result<Unit> = withContext(Dispatchers.IO) {
         if (!storage.isPaired()) return@withContext Result.failure(Exception("Terminal is unpaired."))
 
-        return@withContext try {
-            val printerDtos = _printers.value.map { toPrinterHeartbeatDto(it) }
+        syncMutex.withLock {
+            return@withLock try {
+                val printerDtos = _printers.value.map { toPrinterHeartbeatDto(it) }
 
-            val request = CompositeHeartbeatRequest(
-                connectorId = storage.connectorId,
-                hostname = _connectorInfo.value.hostname,
-                ipAddress = _connectorInfo.value.ipAddress,
-                version = _connectorInfo.value.version,
-                status = "ONLINE",
-                printers = printerDtos
-            )
+                val request = CompositeHeartbeatRequest(
+                    connectorId = storage.connectorId,
+                    hostname = _connectorInfo.value.hostname,
+                    ipAddress = _connectorInfo.value.ipAddress,
+                    version = _connectorInfo.value.version,
+                    status = "ONLINE",
+                    printers = printerDtos
+                )
 
-            val response = api.sendHeartbeat(request)
-            if (response.isSuccessful) {
-                val body = response.body()
-                if (body != null && body.success) {
-                    val now = System.currentTimeMillis()
-                    storage.lastSyncTimestamp = now
-                    _connectorInfo.update { it.copy(lastSyncTimestamp = now) }
-                    _connectionStatus.value = ConnectionStatus.CONNECTED
+                val response = api.sendHeartbeat(request)
+                if (response.isSuccessful) {
+                    val body = response.body()
+                    if (body != null && body.success) {
+                        val now = System.currentTimeMillis()
+                        storage.lastSyncTimestamp = now
+                        lastSyncCompletedAtMs = now
+                        _connectorInfo.update { it.copy(lastSyncTimestamp = now) }
+                        _connectionStatus.value = ConnectionStatus.CONNECTED
 
-                    // Deduplicate and merge pending jobs from cloud
-                    val incomingJobs = body.jobs.map { mapCloudJob(it) }
-                    reconcileIncomingJobs(incomingJobs)
-                    _jobs.value.filter {
-                        it.state == JobState.READY &&
-                        it.isFileAvailable &&
-                        (it.id !in pendingForegroundUiJobs || isForegroundPrintUiAvailable())
-                    }.forEach { ready ->
-                        pendingForegroundUiJobs.remove(ready.id)
-                        scope.launch { printJob(ready.id) }
-                    }
+                        // Deduplicate and merge pending jobs from cloud
+                        val incomingJobs = body.jobs.map { mapCloudJob(it) }
+                        reconcileIncomingJobs(incomingJobs)
 
-                    addLog(
-                        LogLevel.CLOUD,
-                        "HeartbeatSync",
-                        "Heartbeat acknowledged. Pending cloud jobs: ${body.pendingJobCount}."
-                    )
-
-                    // Auto-claim, download and print eligible jobs (QUEUED, RECEIVED, WAITING_FOR_PRINTER without local file)
-                    val eligibleJobs = _jobs.value.filter {
-                        (it.state in listOf(JobState.QUEUED, JobState.RECEIVED, JobState.WAITING_FOR_PRINTER)) && !it.isFileAvailable
-                    }
-                    for (job in eligibleJobs) {
-                        scope.launch {
-                            claimAndDownloadJob(job.id)
+                        _jobs.value.filter {
+                            it.state == JobState.READY &&
+                                it.isFileAvailable &&
+                                !jobStateStore.shouldPreventAutoReprint(it.id) &&
+                                (it.id !in pendingForegroundUiJobs || isForegroundPrintUiAvailable())
+                        }.forEach { ready ->
+                            pendingForegroundUiJobs.remove(ready.id)
+                            scope.launch { printJob(ready.id) }
                         }
-                    }
 
-                    Result.success(Unit)
+                        addLog(
+                            LogLevel.CLOUD,
+                            "HeartbeatSync",
+                            "Heartbeat acknowledged. Pending cloud jobs: ${body.pendingJobCount}."
+                        )
+
+                        // Auto-claim, download and verify eligible jobs without local verified files
+                        val eligibleJobs = _jobs.value.filter {
+                            (it.state in listOf(JobState.QUEUED, JobState.RECEIVED, JobState.WAITING_FOR_PRINTER)) &&
+                                !it.isFileAvailable &&
+                                !jobStateStore.shouldPreventAutoReprint(it.id)
+                        }
+                        for (job in eligibleJobs) {
+                            scope.launch {
+                                claimAndDownloadJob(job.id)
+                            }
+                        }
+
+                        Result.success(Unit)
+                    } else {
+                        Result.failure(Exception(body?.error ?: "Heartbeat rejected by cloud"))
+                    }
                 } else {
-                    Result.failure(Exception(body?.error ?: "Heartbeat rejected by cloud"))
+                    if (response.code() == 401) {
+                        _connectionStatus.value = ConnectionStatus.ERROR
+                        addLog(LogLevel.ERROR, "Auth", "Authentication revoked. Please re-pair workspace.")
+                    }
+                    Result.failure(Exception("Heartbeat HTTP error ${response.code()}"))
                 }
-            } else {
-                if (response.code() == 401) {
-                    _connectionStatus.value = ConnectionStatus.ERROR
-                    addLog(LogLevel.ERROR, "Auth", "Authentication revoked. Please re-pair workspace.")
-                }
-                Result.failure(Exception("Heartbeat HTTP error ${response.code()}"))
+            } catch (e: Exception) {
+                _connectionStatus.value = ConnectionStatus.RECONNECTING
+                addLog(LogLevel.WARN, "Network", "Heartbeat sync failed: ${e.localizedMessage}", errorCategory = "HEARTBEAT")
+                Result.failure(e)
             }
-        } catch (e: Exception) {
-            _connectionStatus.value = ConnectionStatus.RECONNECTING
-            addLog(LogLevel.WARN, "Network", "Heartbeat sync failed: ${e.localizedMessage}")
-            Result.failure(e)
         }
     }
 
@@ -375,38 +408,55 @@ class NetworkConnectorRepository(
 
             for (incoming in incomingJobs) {
                 val existing = currentMap[incoming.id]
+                val preventReprint = jobStateStore.shouldPreventAutoReprint(incoming.id)
                 if (existing == null) {
                     newItems.add(incoming)
-                    addLog(LogLevel.INFO, "Job", "Job discovered: '${incoming.title}' (${incoming.id}, state: ${incoming.state})")
+                    addLog(
+                        LogLevel.INFO,
+                        "Job",
+                        "Job discovered: '${incoming.title}' (${incoming.id}, files=${incoming.files.size}, state=${incoming.state})",
+                        jobId = incoming.id,
+                        currentState = incoming.state.name
+                    )
                 } else {
-                    // Preserve active download/verifying/printing/waiting state and local spool path
-                    if (incoming.state in listOf(JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED)) {
+                    if (incoming.state in listOf(JobState.COMPLETED, JobState.CANCELLED)) {
                         pendingForegroundUiJobs.remove(existing.id)
-                        newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath))
+                        jobStateStore.remove(incoming.id)
+                        newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath, files = existing.files.ifEmpty { incoming.files }))
+                    } else if (incoming.state == JobState.FAILED) {
+                        pendingForegroundUiJobs.remove(existing.id)
+                        newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath, files = existing.files.ifEmpty { incoming.files }))
+                    } else if (preventReprint) {
+                        val safeState = if (existing.state == JobState.COMPLETED) JobState.COMPLETED else JobState.PROCESSING
+                        newItems.add(
+                            existing.copy(
+                                state = safeState,
+                                isPhysicalOutcomeUncertain = true
+                            )
+                        )
                     } else if (existing.state in listOf(JobState.CLAIMING, JobState.DOWNLOADING, JobState.VERIFYING, JobState.PROCESSING, JobState.PRINTING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED) || existing.id in pendingForegroundUiJobs) {
                         newItems.add(existing)
-                    } else if (incoming.state in listOf(JobState.PROCESSING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED)) {
-                        newItems.add(incoming.copy(localSpoolPath = existing.localSpoolPath))
                     } else if (existing.isFileAvailable) {
-                        val hasPrinter = _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE }
+                        val printerReady = resolveTargetPrinterForJob(existing) is PrinterSelectionOutcome.Selected
                         val merged = incoming.copy(
+                            files = existing.files,
                             localSpoolPath = existing.localSpoolPath,
                             downloadProgress = 1f,
                             calculatedSha256 = existing.calculatedSha256 ?: incoming.checksumSha256,
+                            targetPrinterId = incoming.targetPrinterId ?: existing.targetPrinterId,
                             state = if (existing.state == JobState.COMPLETED) JobState.COMPLETED
-                                    else if (hasPrinter) JobState.READY
-                                    else JobState.WAITING_FOR_PRINTER
+                                else if (printerReady) JobState.READY
+                                else JobState.WAITING_FOR_PRINTER
                         )
                         newItems.add(merged)
                     } else {
-                        val hasPrinter = _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE }
-                        val merged = incoming.copy(
-                            localSpoolPath = existing.localSpoolPath ?: incoming.localSpoolPath,
-                            state = if (!existing.localSpoolPath.isNullOrBlank() && File(existing.localSpoolPath).exists()) {
-                                if (hasPrinter) JobState.READY else JobState.WAITING_FOR_PRINTER
-                            } else incoming.state
+                        newItems.add(
+                            incoming.copy(
+                                files = existing.files.ifEmpty { incoming.files },
+                                localSpoolPath = existing.localSpoolPath ?: incoming.localSpoolPath,
+                                targetPrinterId = incoming.targetPrinterId ?: existing.targetPrinterId
+                            )
                         )
-                        newItems.add(merged)
                     }
                     currentMap.remove(incoming.id)
                 }
@@ -425,71 +475,206 @@ class NetworkConnectorRepository(
         }
     }
 
+    private fun resolveVerifiedLocalFiles(job: PrintJobItem): List<LocalJobStateStore.PersistedFileEntry>? {
+        val persisted = jobStateStore.get(job.id)?.verifiedFiles.orEmpty()
+        val expectedFiles = job.files
+        if (expectedFiles.isEmpty()) {
+            val single = spoolStorage.getSpoolFile(job.id)
+                ?: job.localSpoolPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                ?: return null
+            if (!job.checksumSha256.isNullOrBlank() && !verifyLocalSha256(single, job.checksumSha256)) {
+                return null
+            }
+            val hash = calculateSha256(single)
+            return listOf(
+                LocalJobStateStore.PersistedFileEntry(
+                    fileId = "${job.id}_f0",
+                    fileIndex = 0,
+                    fileName = job.title,
+                    mimeType = job.mimeType,
+                    fileSize = single.length(),
+                    expectedSha256 = job.checksumSha256,
+                    calculatedSha256 = hash,
+                    localSpoolPath = single.absolutePath
+                )
+            )
+        }
+
+        val resolved = mutableListOf<LocalJobStateStore.PersistedFileEntry>()
+        for (item in expectedFiles.sortedBy { it.fileIndex }) {
+            val candidateFile = item.localSpoolPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                ?: persisted.firstOrNull { it.fileIndex == item.fileIndex && it.fileId == item.id }
+                    ?.localSpoolPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                ?: spoolStorage.getSpoolFileForEntry(job.id, item.fileIndex, item.id)
+                ?: if (expectedFiles.size == 1) spoolStorage.getSpoolFile(job.id) else null
+
+            if (candidateFile == null || !candidateFile.exists() || candidateFile.length() == 0L) {
+                return null
+            }
+            if (!item.checksumSha256.isNullOrBlank() && !verifyLocalSha256(candidateFile, item.checksumSha256)) {
+                return null
+            }
+            val hash = calculateSha256(candidateFile)
+            resolved.add(
+                LocalJobStateStore.PersistedFileEntry(
+                    fileId = item.id,
+                    fileIndex = item.fileIndex,
+                    fileName = item.fileName,
+                    mimeType = item.mimeType,
+                    fileSize = candidateFile.length(),
+                    expectedSha256 = item.checksumSha256,
+                    calculatedSha256 = hash,
+                    localSpoolPath = candidateFile.absolutePath
+                )
+            )
+        }
+        return resolved
+    }
+
+    private suspend fun postJobEventSafe(
+        jobId: String,
+        event: String,
+        note: String,
+        idempotencyKey: String? = null,
+        extraMetadata: Map<String, Any?>? = null
+    ) {
+        try {
+            val meta = mutableMapOf<String, Any?>()
+            if (extraMetadata != null) meta.putAll(extraMetadata)
+            if (!idempotencyKey.isNullOrBlank()) meta["idempotencyKey"] = idempotencyKey
+            api.recordJobEvent(
+                jobId,
+                RecordJobEventRequest(
+                    connectorId = storage.connectorId,
+                    event = event,
+                    metadata = meta.ifEmpty { null },
+                    note = DiagnosticLogger.redact(note)
+                )
+            )
+        } catch (_: Exception) {
+            // Event tracing is best-effort alongside durable local state & status endpoints.
+        }
+    }
+
+    private fun inferCanonicalErrorStage(errorCode: String): String {
+        val code = errorCode.uppercase(Locale.ROOT)
+        return when {
+            code.contains("CLAIM") -> "CLAIM"
+            code.contains("CHECKSUM") || code.contains("SIGNATURE") || code.contains("FORMAT") || code.contains("VALIDATION") -> "VERIFY"
+            code.contains("DOWNLOAD") || code.contains("CONNECTING") || code.contains("STREAMING") || code.contains("EMPTY_BODY") || code.contains("LENGTH_MISMATCH") -> "DOWNLOAD"
+            code.contains("RENDER") || code.contains("NORMALIZ") || code.contains("PDF_") || code.contains("DOCUMENT_TOO_TALL") || code.contains("MEMORY") -> "NORMALIZE"
+            code.contains("PRINTER_") || code.contains("CAPABIL") || code.contains("DRIVER") -> "DISCOVERY"
+            code.contains("ABORT") || code.contains("TIMEOUT") -> "MONITOR"
+            code.contains("USB") || code.contains("BLUETOOTH") || code.contains("IPP") || code.contains("TCP") || code.contains("SOCKET") || code.contains("DISPATCH") -> "SUBMIT"
+            else -> "REPORT"
+        }
+    }
+
     override suspend fun claimAndDownloadJob(jobId: String): Result<PrintJobItem> = withContext(Dispatchers.IO) {
         val mutex = jobMutexes.computeIfAbsent(jobId) { Mutex() }
         mutex.withLock {
             val job = _jobs.value.find { it.id == jobId }
                 ?: return@withContext Result.failure(Exception("Job $jobId not found in local queue"))
 
+            if (jobStateStore.shouldPreventAutoReprint(jobId)) {
+                addLog(
+                    LogLevel.WARN,
+                    "Recovery",
+                    "Blocked duplicate download/reprint for already submitted job $jobId.",
+                    jobId = jobId,
+                    currentState = job.state.name
+                )
+                return@withContext Result.success(job)
+            }
+
             if (job.state in listOf(JobState.DOWNLOADING, JobState.VERIFYING, JobState.PROCESSING, JobState.PRINTING, JobState.COMPLETED, JobState.CANCELLED)) {
                 return@withContext Result.success(job)
             }
 
-            // Spool Deduplication: check local spool cache first to avoid re-downloading already verified files
-            val existingSpoolFile = spoolStorage.getSpoolFile(jobId)
-            if (existingSpoolFile != null && existingSpoolFile.exists() && existingSpoolFile.length() > 0) {
-                val isChecksumValid = if (!job.checksumSha256.isNullOrBlank()) {
-                    verifyLocalSha256(existingSpoolFile, job.checksumSha256)
+            // Spool Deduplication: check local spool cache across ALL files to avoid re-downloading verified files
+            val cachedEntries = resolveVerifiedLocalFiles(job)
+            if (cachedEntries != null) {
+                jobStateStore.saveVerifiedFiles(jobId, cachedEntries)
+                val updatedFileItems = cachedEntries.map { entry ->
+                    PrintJobFileItem(
+                        id = entry.fileId,
+                        fileIndex = entry.fileIndex,
+                        fileName = entry.fileName,
+                        mimeType = entry.mimeType,
+                        fileSize = entry.fileSize,
+                        checksumSha256 = entry.expectedSha256,
+                        calculatedSha256 = entry.calculatedSha256,
+                        downloadUrl = job.files.getOrNull(entry.fileIndex)?.downloadUrl ?: job.downloadUrl,
+                        localSpoolPath = entry.localSpoolPath,
+                        verified = true
+                    )
+                }
+                addLog(
+                    LogLevel.INFO,
+                    "Spool",
+                    "Spool cache hit: Verified ${cachedEntries.size} file(s) already exist locally for job $jobId. Bypassing network download.",
+                    jobId = jobId
+                )
+
+                val printerOutcome = resolveTargetPrinterForJob(job)
+                val targetState = if (printerOutcome is PrinterSelectionOutcome.Selected) {
+                    JobState.READY
                 } else {
-                    true
+                    JobState.WAITING_FOR_PRINTER
                 }
 
-                if (isChecksumValid) {
-                    val localHash = calculateSha256(existingSpoolFile)
+                val cachedJob = updateJobState(jobId) {
+                    it.copy(
+                        state = targetState,
+                        files = updatedFileItems,
+                        localSpoolPath = updatedFileItems.firstOrNull()?.localSpoolPath,
+                        downloadProgress = 1f,
+                        calculatedSha256 = updatedFileItems.firstOrNull()?.calculatedSha256
+                    )
+                }
+
+                return@withContext if (printerOutcome is PrinterSelectionOutcome.Selected) {
+                    addLog(
+                        LogLevel.INFO,
+                        "Print",
+                        "Printer '${printerOutcome.printer.name}' ready. Dispatching physical print from verified local spool.",
+                        jobId = jobId,
+                        printerId = printerOutcome.printer.id,
+                        transport = printerOutcome.printer.connectionType.name
+                    )
+                    executePhysicalPrint(jobId)
+                } else {
+                    val unavailable = printerOutcome as PrinterSelectionOutcome.Unavailable
                     addLog(
                         LogLevel.INFO,
                         "Spool",
-                        "Spool cache hit: Verified file already exists locally for job $jobId (${existingSpoolFile.length()} bytes, SHA-256: $localHash). Bypassing network download."
+                        "Job $jobId WAITING_FOR_PRINTER (${unavailable.errorCode}): ${unavailable.reason}",
+                        jobId = jobId,
+                        errorCategory = unavailable.errorCode
                     )
-
-                    val onlinePrinter = resolveTargetPrinter(job.printerName)
-
-                    val targetState = if (onlinePrinter != null) JobState.READY else JobState.WAITING_FOR_PRINTER
-
-                    val cachedJob = updateJobState(jobId) {
-                        it.copy(
-                            state = targetState,
-                            localSpoolPath = existingSpoolFile.absolutePath,
-                            downloadProgress = 1f,
-                            calculatedSha256 = localHash
-                        )
-                    }
-
-                    if (onlinePrinter != null) {
-                        addLog(LogLevel.INFO, "Print", "Online printer '${onlinePrinter.name}' ready. Dispatching physical print from cached spool file.")
-                        return@withContext executePhysicalPrint(jobId, existingSpoolFile)
-                    } else {
-                        addLog(LogLevel.INFO, "Spool", "Job $jobId is WAITING_FOR_PRINTER. File verified & preview ready. Printer is offline.")
-                        return@withContext Result.success(cachedJob ?: job)
-                    }
-                } else {
-                    addLog(LogLevel.WARN, "Spool", "Existing local spool file failed SHA-256 integrity check. Purging corrupt file and downloading fresh copy.")
-                    spoolStorage.deleteSpoolFile(jobId)
+                    Result.success(cachedJob ?: job)
                 }
+            } else {
+                // Incomplete or corrupted cached entries must never be trusted
+                spoolStorage.deleteSpoolFile(jobId)
             }
 
-            // 1. Atomic Job Claim
+            // 1. Atomic Job Claim BEFORE downloading so signed URLs are fresh and ownership is locked
             updateJobState(jobId) { it.copy(state = JobState.CLAIMING) }
-            addLog(LogLevel.INFO, "Job", "Claim requested for job: $jobId")
+            addLog(LogLevel.INFO, "Job", "Claim requested for job $jobId", jobId = jobId, previousState = job.state.name, currentState = "CLAIMING")
 
-            val claimResult = executeClaimWithRetry(jobId)
+            val claimResult = executeClaimWithRetry(jobId, job.targetPrinterId)
             if (claimResult.isFailure) {
                 val ex = claimResult.exceptionOrNull() ?: Exception("Claim failed")
                 return@withContext Result.failure(ex)
             }
 
-            updateJobState(jobId) { it.copy(state = JobState.CLAIMED) }
-            addLog(LogLevel.INFO, "Job", "Claim successful for job: $jobId")
+            val claimedCloudJob = claimResult.getOrNull()
+            val refreshedJob = claimedCloudJob?.let { mapCloudJob(it) } ?: job
+            updateJobState(jobId) {
+                refreshedJob.copy(state = JobState.CLAIMED)
+            }
+            addLog(LogLevel.INFO, "Job", "Claim successful for job $jobId", jobId = jobId, previousState = "CLAIMING", currentState = "CLAIMED")
 
             try {
                 api.updateJobStatus(
@@ -500,108 +685,210 @@ class NetworkConnectorRepository(
                         notes = "Acquired by Android Connector ${storage.connectorId}"
                     )
                 )
-            } catch (ignored: Exception) {}
+            } catch (_: Exception) {}
 
-            // 2. Binary Download & Checksum Verification
-            val downloadUrl = resolveDownloadUrl(job.downloadUrl)
-            if (downloadUrl.isNullOrBlank()) {
-                val err = "Missing binary download URL from cloud API contract"
+            // 2. Multi-file Sequential Binary Download & Strict Checksum Verification
+            val filesToDownload = if (refreshedJob.files.isNotEmpty()) {
+                refreshedJob.files.sortedBy { it.fileIndex }
+            } else {
+                listOfNotNull(
+                    refreshedJob.downloadUrl?.let { url ->
+                        PrintJobFileItem(
+                            id = "${jobId}_f0",
+                            fileIndex = 0,
+                            fileName = refreshedJob.title,
+                            mimeType = refreshedJob.mimeType,
+                            fileSize = refreshedJob.totalBytes,
+                            checksumSha256 = refreshedJob.checksumSha256,
+                            downloadUrl = url
+                        )
+                    }
+                )
+            }
+
+            if (filesToDownload.isEmpty()) {
+                val err = "Missing binary file descriptors or download URLs from cloud API contract"
                 failJob(jobId, "DOWNLOAD_MISSING_URL", err)
                 return@withContext Result.failure(Exception(err))
             }
 
-            val tempFile = spoolStorage.createTempFile(jobId)
             updateJobState(jobId) { it.copy(state = JobState.DOWNLOADING, downloadProgress = 0f) }
-            addLog(LogLevel.INFO, "Download", "Started streaming binary for job: $jobId from: $downloadUrl (expected size: ${job.fileSizeFormatted}, expected SHA-256: ${job.checksumSha256 ?: "none"})")
 
-            val downloadResult = downloader.download(
-                downloadUrl = downloadUrl,
-                targetTempFile = tempFile,
-                expectedSha256 = job.checksumSha256,
-                token = storage.workspaceToken,
-                terminalId = storage.connectorId,
-                expectedBytes = job.totalBytes.takeIf { it > 0 }
-            ) { bytesRead, totalBytes, progress ->
-                updateJobState(jobId) {
-                    it.copy(
-                        downloadedBytes = bytesRead,
-                        totalBytes = totalBytes,
-                        downloadProgress = progress
-                    )
+            val verifiedEntries = mutableListOf<LocalJobStateStore.PersistedFileEntry>()
+            val completedFileItems = mutableListOf<PrintJobFileItem>()
+            var totalAggregatedBytes = 0L
+
+            for ((index, fileEntry) in filesToDownload.withIndex()) {
+                val downloadUrl = resolveDownloadUrl(fileEntry.downloadUrl)
+                if (downloadUrl.isNullOrBlank()) {
+                    spoolStorage.deleteSpoolFile(jobId)
+                    val err = "Missing download URL for file #${index + 1} (${fileEntry.fileName})"
+                    failJob(jobId, "DOWNLOAD_MISSING_URL", err)
+                    return@withContext Result.failure(Exception(err))
+                }
+
+                val tempFile = spoolStorage.createTempFileForEntry(jobId, fileEntry.fileIndex, fileEntry.id)
+                addLog(
+                    LogLevel.INFO,
+                    "Download",
+                    "Downloading file ${index + 1}/${filesToDownload.size} ('${fileEntry.fileName}', expectedSha=${fileEntry.checksumSha256 ?: "none"})",
+                    jobId = jobId,
+                    currentState = "DOWNLOADING"
+                )
+
+                val downloadResult = downloader.download(
+                    downloadUrl = downloadUrl,
+                    targetTempFile = tempFile,
+                    expectedSha256 = fileEntry.checksumSha256,
+                    token = storage.workspaceToken,
+                    terminalId = storage.connectorId,
+                    expectedBytes = fileEntry.fileSize.takeIf { it > 0 }
+                ) { _, _, fileProgress ->
+                    val aggregateProgress = ((index.toFloat() + fileProgress) / filesToDownload.size.toFloat()).coerceIn(0f, 1f)
+                    updateJobState(jobId) {
+                        it.copy(
+                            downloadProgress = aggregateProgress,
+                            downloadedBytes = totalAggregatedBytes
+                        )
+                    }
+                }
+
+                when (downloadResult) {
+                    is DownloadResult.Success -> {
+                        updateJobState(jobId) { it.copy(state = JobState.VERIFYING) }
+
+                        val detected = try {
+                            DocumentFormat.detect(tempFile)
+                        } catch (e: PrintPipelineException) {
+                            tempFile.delete()
+                            spoolStorage.deleteSpoolFile(jobId)
+                            failJob(jobId, e.code, e.message.orEmpty())
+                            return@withContext Result.failure(e)
+                        }
+
+                        val ext = detected.name.lowercase(Locale.ROOT)
+                        val finalizedFile = if (filesToDownload.size == 1 && fileEntry.fileIndex == 0) {
+                            spoolStorage.finalizeSpoolFile(jobId, tempFile, ext)
+                        } else {
+                            spoolStorage.finalizeSpoolFileForEntry(jobId, fileEntry.fileIndex, fileEntry.id, tempFile, ext)
+                        }
+                        totalAggregatedBytes += finalizedFile.length()
+
+                        verifiedEntries.add(
+                            LocalJobStateStore.PersistedFileEntry(
+                                fileId = fileEntry.id,
+                                fileIndex = fileEntry.fileIndex,
+                                fileName = fileEntry.fileName,
+                                mimeType = detected.mimeType,
+                                fileSize = finalizedFile.length(),
+                                expectedSha256 = fileEntry.checksumSha256 ?: downloadResult.serverHeaderSha256,
+                                calculatedSha256 = downloadResult.calculatedSha256,
+                                localSpoolPath = finalizedFile.absolutePath
+                            )
+                        )
+                        completedFileItems.add(
+                            fileEntry.copy(
+                                mimeType = detected.mimeType,
+                                fileSize = finalizedFile.length(),
+                                calculatedSha256 = downloadResult.calculatedSha256,
+                                localSpoolPath = finalizedFile.absolutePath,
+                                verified = true
+                            )
+                        )
+                    }
+
+                    is DownloadResult.Failure -> {
+                        tempFile.delete()
+                        spoolStorage.deleteSpoolFile(jobId)
+                        val errCode = downloadResult.stage.name
+                        val errMsg = "File ${index + 1}/${filesToDownload.size} ('${fileEntry.fileName}'): ${downloadResult.message}"
+                        failJob(jobId, errCode, errMsg)
+                        return@withContext Result.failure(Exception(errMsg))
+                    }
                 }
             }
 
-            when (downloadResult) {
-                is DownloadResult.Success -> {
-                    updateJobState(jobId) {
-                        it.copy(
-                            state = JobState.VERIFYING,
-                            calculatedSha256 = downloadResult.calculatedSha256
-                        )
-                    }
+            // Persist verified multi-file manifest & telemetry
+            jobStateStore.saveVerifiedFiles(jobId, verifiedEntries)
+            updateSpoolTelemetry()
 
-                    addLog(
-                        LogLevel.INFO,
-                        "Download",
-                        "Binary download complete. downloaded Android bytes: ${downloadResult.totalBytes}, expected checksum: ${job.checksumSha256 ?: downloadResult.serverHeaderSha256 ?: "N/A"}, calculated checksum: ${downloadResult.calculatedSha256}, temp file size: ${tempFile.length()} bytes"
+            val firstFile = completedFileItems.first()
+            addLog(
+                LogLevel.INFO,
+                "Spool",
+                "Verified & staged ${completedFileItems.size} file(s) ($totalAggregatedBytes bytes total) for job $jobId",
+                jobId = jobId,
+                currentState = "VERIFIED"
+            )
+
+            postJobEventSafe(
+                jobId,
+                "DOWNLOADED",
+                "Downloaded ${completedFileItems.size} file(s) ($totalAggregatedBytes bytes)",
+                idempotencyKey = "$jobId:DOWNLOADED:${completedFileItems.size}"
+            )
+            postJobEventSafe(
+                jobId,
+                "VERIFIED",
+                "SHA-256 verified for all ${completedFileItems.size} file(s)",
+                idempotencyKey = "$jobId:VERIFIED:${completedFileItems.size}"
+            )
+
+            val printerOutcome = resolveTargetPrinterForJob(refreshedJob)
+            val targetState = if (printerOutcome is PrinterSelectionOutcome.Selected) {
+                JobState.READY
+            } else {
+                JobState.WAITING_FOR_PRINTER
+            }
+
+            val readyJob = updateJobState(jobId) {
+                it.copy(
+                    state = targetState,
+                    files = completedFileItems,
+                    localSpoolPath = firstFile.localSpoolPath,
+                    mimeType = firstFile.mimeType,
+                    totalBytes = totalAggregatedBytes,
+                    downloadedBytes = totalAggregatedBytes,
+                    calculatedSha256 = firstFile.calculatedSha256,
+                    downloadProgress = 1f
+                )
+            }
+
+            try {
+                api.updateJobStatus(
+                    jobId,
+                    UpdateJobStatusRequest(
+                        connectorId = storage.connectorId,
+                        status = "PROCESSING",
+                        notes = "All ${completedFileItems.size} file(s) downloaded & SHA-256 verified ($totalAggregatedBytes bytes)"
                     )
+                )
+                addLog(LogLevel.CLOUD, "Status", "Reported PROCESSING for spooled job $jobId", jobId = jobId, currentState = "PROCESSING")
+            } catch (e: Exception) {
+                addLog(LogLevel.WARN, "Status", "Status update failed: ${e.localizedMessage}", jobId = jobId, errorCategory = "STATUS_SYNC")
+            }
 
-                    val detected = try { DocumentFormat.detect(tempFile) } catch (e: PrintPipelineException) {
-                        tempFile.delete()
-                        failJob(jobId, e.code, e.message.orEmpty())
-                        return@withContext Result.failure(e)
-                    }
-                    val extension = detected.name.lowercase()
-                    val finalizedFile = spoolStorage.finalizeSpoolFile(jobId, tempFile, extension)
-                    updateSpoolTelemetry()
-                    addLog(LogLevel.INFO, "Spool", "Staged local spool file: ${finalizedFile.name} (final size: ${finalizedFile.length()} bytes). Preview is now available.")
-
-                    // 3. Stage 1 Complete: Staged in Local Spool, FILE AVAILABLE & PREVIEW AVAILABLE
-                    val onlinePrinter = resolveTargetPrinter(job.printerName)
-
-                    val targetState = if (onlinePrinter != null) JobState.READY else JobState.WAITING_FOR_PRINTER
-
-                    val readyJob = updateJobState(jobId) {
-                        it.copy(
-                            state = targetState,
-                            localSpoolPath = finalizedFile.absolutePath,
-                            mimeType = detected.mimeType,
-                            downloadProgress = 1f
-                        )
-                    }
-
-                    try {
-                        api.updateJobStatus(
-                            jobId,
-                            UpdateJobStatusRequest(
-                                connectorId = storage.connectorId,
-                                // Cloud PROCESSING means safely spooled; waiting is a local hardware state.
-                                status = "PROCESSING",
-                                notes = "Document downloaded & verified in local spool (${finalizedFile.length()} bytes). SHA-256: ${downloadResult.calculatedSha256}"
-                            )
-                        )
-                        addLog(LogLevel.CLOUD, "Status", "Reported PROCESSING for spooled job $jobId")
-                    } catch (e: Exception) {
-                        addLog(LogLevel.WARN, "Status", "Status update failed: ${e.localizedMessage}")
-                    }
-
-                    // 4. Check for Online Printer (Stage 2 Print Delivery)
-                    if (onlinePrinter != null) {
-                        addLog(LogLevel.INFO, "Print", "Online printer '${onlinePrinter.name}' ready. Dispatching physical print.")
-                        return@withContext executePhysicalPrint(jobId, finalizedFile)
-                    } else {
-                        addLog(LogLevel.INFO, "Spool", "Cloud delivery complete: File verified & preview ready. Printer is offline/unconnected. Job is WAITING_FOR_PRINTER.")
-                        return@withContext Result.success(readyJob ?: job)
-                    }
-                }
-
-                is DownloadResult.Failure -> {
-                    spoolStorage.deleteSpoolFile(jobId)
-                    val errCode = downloadResult.stage.name
-                    val errMsg = downloadResult.message
-                    failJob(jobId, errCode, errMsg)
-                    return@withContext Result.failure(Exception(errMsg))
-                }
+            return@withContext if (printerOutcome is PrinterSelectionOutcome.Selected) {
+                addLog(
+                    LogLevel.INFO,
+                    "Print",
+                    "Online printer '${printerOutcome.printer.name}' ready. Dispatching physical print.",
+                    jobId = jobId,
+                    printerId = printerOutcome.printer.id,
+                    transport = printerOutcome.printer.connectionType.name
+                )
+                executePhysicalPrint(jobId)
+            } else {
+                val unavailable = printerOutcome as PrinterSelectionOutcome.Unavailable
+                addLog(
+                    LogLevel.INFO,
+                    "Spool",
+                    "Cloud delivery complete; waiting for printer (${unavailable.errorCode}): ${unavailable.reason}",
+                    jobId = jobId,
+                    currentState = "WAITING_FOR_PRINTER",
+                    errorCategory = unavailable.errorCode
+                )
+                Result.success(readyJob ?: refreshedJob)
             }
         }
     }
@@ -612,162 +899,404 @@ class NetworkConnectorRepository(
         val job = _jobs.value.find { it.id == jobId }
             ?: return@withContext Result.failure(Exception("Job $jobId not found in local queue"))
 
-        val spoolPath = job.localSpoolPath
-        if (spoolPath.isNullOrBlank()) {
-            return@withContext Result.failure(Exception("No local file available for job $jobId. Please download first."))
+        if (jobStateStore.shouldPreventAutoReprint(jobId)) {
+            return@withContext Result.failure(Exception("Job $jobId already entered hardware dispatch; verify physical output instead of reprinting"))
         }
 
-        val spoolFile = File(spoolPath)
-        if (!spoolFile.exists()) {
-            return@withContext Result.failure(Exception("Local spool file missing on device: $spoolPath"))
-        }
+        val entries = resolveVerifiedLocalFiles(job)
+            ?: return@withContext Result.failure(Exception("Verified local spool file(s) unavailable for job $jobId. Download first."))
 
-        return@withContext executePhysicalPrint(jobId, spoolFile)
+        return@withContext executePhysicalPrint(jobId, entries)
     }
 
-    private suspend fun executePhysicalPrint(jobId: String, spoolFile: File): Result<PrintJobItem> {
+    private suspend fun executePhysicalPrint(
+        jobId: String,
+        verifiedEntriesOverride: List<LocalJobStateStore.PersistedFileEntry>? = null
+    ): Result<PrintJobItem> {
         val mutex = printMutexes.computeIfAbsent(jobId) { Mutex() }
         if (!mutex.tryLock()) return Result.failure(Exception("Print already in progress"))
         return try {
+            if (jobStateStore.shouldPreventAutoReprint(jobId)) {
+                return Result.failure(Exception("Duplicate print blocked by local dispatch journal"))
+            }
             val job = _jobs.value.find { it.id == jobId }
                 ?: return Result.failure(Exception("Job not found"))
             if (job.state !in listOf(JobState.READY, JobState.WAITING_FOR_PRINTER)) {
                 return Result.failure(Exception("Job is not ready for dispatch: ${job.state}"))
             }
-            doPhysicalPrint(jobId, spoolFile)
+            val entries = verifiedEntriesOverride ?: resolveVerifiedLocalFiles(job)
+                ?: return Result.failure(Exception("Verified spool files missing or corrupted on disk"))
+            doPhysicalPrint(jobId, entries)
         } finally {
             mutex.unlock()
         }
     }
 
-    private suspend fun doPhysicalPrint(jobId: String, spoolFile: File): Result<PrintJobItem> {
+    private suspend fun doPhysicalPrint(
+        jobId: String,
+        filesToPrint: List<LocalJobStateStore.PersistedFileEntry>
+    ): Result<PrintJobItem> {
         val job = _jobs.value.find { it.id == jobId } ?: return Result.failure(Exception("Job not found"))
-        val targetPrinter = resolveTargetPrinter(job.printerName) ?: run {
-            updateJobState(jobId) { it.copy(state = JobState.WAITING_FOR_PRINTER) }
-            if (loggedUnavailableJobs.add(jobId)) {
-                addLog(
-                    LogLevel.WARN,
-                    "Print",
-                    "Job $jobId waiting: select an online default printer in Devices or enable Android Print Service fallback in Settings."
-                )
+        val targetPrinter = when (val outcome = resolveTargetPrinterForJob(job)) {
+            is PrinterSelectionOutcome.Selected -> outcome.printer
+            is PrinterSelectionOutcome.Unavailable -> {
+                updateJobState(jobId) { it.copy(state = JobState.WAITING_FOR_PRINTER) }
+                if (loggedUnavailableJobs.add(jobId)) {
+                    addLog(
+                        LogLevel.WARN,
+                        "Print",
+                        "Job $jobId waiting (${outcome.errorCode}): ${outcome.reason}",
+                        jobId = jobId,
+                        errorCategory = outcome.errorCode
+                    )
+                }
+                return Result.failure(Exception("${outcome.errorCode}: ${outcome.reason}"))
             }
-            return Result.failure(Exception("SELECTED_PRINTER_UNAVAILABLE: Select/configure an online printer in Devices or enable Android Print Service fallback."))
         }
         loggedUnavailableJobs.remove(jobId)
-        // Cached files are not a lease. Revalidate ownership before any physical side effect.
-        val claim = executeClaimWithRetry(jobId)
+
+        // Revalidate lease BEFORE hardware submission
+        val claim = executeClaimWithRetry(jobId, job.targetPrinterId)
         if (claim.isFailure) {
             val claimErr = claim.exceptionOrNull()!!
-            addLog(LogLevel.WARN, "Job", "Dispatch claim check failed for job $jobId: ${claimErr.message}")
+            addLog(
+                LogLevel.WARN,
+                "Job",
+                "Dispatch claim check failed for job $jobId: ${claimErr.message}",
+                jobId = jobId,
+                errorCategory = "CLAIM_LEASE"
+            )
             return Result.failure(claimErr)
         }
 
+        postJobEventSafe(
+            jobId,
+            "SPOOLED",
+            "Spooled ${filesToPrint.size} verified file(s) for ${targetPrinter.name} (${targetPrinter.connectionType}/${targetPrinter.protocol})",
+            idempotencyKey = "$jobId:SPOOLED:${filesToPrint.size}"
+        )
 
-        updateJobState(jobId) { it.copy(state = JobState.PRINTING, printerName = targetPrinter.name) }
-        addLog(LogLevel.SPOOLER, "PrintStarted", "Job $jobId dispatched to printer '${targetPrinter.name}' via ${targetPrinter.connectionType} (${targetPrinter.protocol})")
+        // Reuse existing printAttemptId if persisted; otherwise generate a unique idempotency attempt ID BEFORE sending bytes
+        val printAttemptId = job.printAttemptId?.takeIf { it.isNotBlank() } ?: "att_${UUID.randomUUID()}"
+        val printerIdentity = "${targetPrinter.connectionType}:${targetPrinter.macAddress}:${targetPrinter.ipAddress ?: ""}"
+        jobStateStore.markSubmitting(
+            jobId = jobId,
+            printAttemptId = printAttemptId,
+            targetPrinterId = targetPrinter.id,
+            targetPrinterIdentity = printerIdentity,
+            totalFileCount = filesToPrint.size
+        )
 
-        try {
-            val response = api.updateJobStatus(
-                jobId,
-                UpdateJobStatusRequest(
-                    connectorId = storage.connectorId,
-                    status = "PRINT_SUBMITTED",
-                    notes = "Dispatch starting on ${targetPrinter.name}; physical output not yet confirmed"
-                )
+        updateJobState(jobId) {
+            it.copy(
+                state = JobState.PRINTING,
+                printerName = targetPrinter.name,
+                printAttemptId = printAttemptId
             )
-            check(response.isSuccessful) { "Cloud dispatch authorization/status failed: HTTP ${response.code()}" }
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            failJob(jobId, "DISPATCH_STATUS_FAILED", e.message ?: "Could not report dispatch intent; nothing sent to printer")
-            return Result.failure(e)
         }
+        addLog(
+            LogLevel.SPOOLER,
+            "PrintStarted",
+            "Job $jobId dispatching ${filesToPrint.size} file(s) to '${targetPrinter.name}' via ${targetPrinter.connectionType} (${targetPrinter.protocol})",
+            jobId = jobId,
+            printerId = targetPrinter.id,
+            transport = targetPrinter.connectionType.name,
+            previousState = "READY",
+            currentState = "PRINTING"
+        )
 
         val config = PrintConfig(
             copies = job.copies,
             color = job.color,
-            duplex = job.duplex
+            duplex = job.duplex,
+            paperSize = job.paperSize,
+            orientation = job.orientation,
+            pageRange = job.pageRange
         )
 
-        val printResult = try {
-            printerEngine.dispatchPrintJob(
-                jobId = jobId,
-                spoolFile = spoolFile,
-                printer = targetPrinter,
-                config = config
-            ) { page, total, progress ->
-                addLog(LogLevel.SPOOLER, "PrintProgress", "Job $jobId printing page $page/$total (${(progress * 100).toInt()}%)")
+        var allFilesConfirmedComplete = true
+        var lastSpoolerJobId: String? = null
+        var lastDetails = ""
+        var submittedCount = 0
+
+        // Renew backend claim lease periodically during slow/multi-file physical printing
+        val leaseRenewalJob = scope.launch {
+            while (isActive) {
+                delay(3 * 60 * 1000L)
+                runCatching { executeClaimWithRetry(jobId, job.targetPrinterId, maxAttempts = 1) }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (unexpected: Throwable) {
-            PrintResult.Failure(
-                jobId = jobId,
-                errorCode = "DISPATCH_UNEXPECTED_ERROR",
-                message = "${unexpected.javaClass.simpleName}: ${unexpected.message ?: "unexpected dispatch error"}",
-                transport = targetPrinter.connectionType,
-                cause = unexpected
-            )
         }
 
-        return when (printResult) {
-            is PrintResult.Success -> {
-                pendingForegroundUiJobs.remove(jobId)
-                val completedJob = updateJobState(jobId) { it.copy(state = JobState.PROCESSING) }
-                addLog(LogLevel.SPOOLER, "PrintSubmitted", "Job $jobId submitted to ${targetPrinter.name}: ${printResult.details}. Physical completion is unconfirmed.")
-
-                try {
-                    api.updateJobStatus(
-                        jobId,
-                        UpdateJobStatusRequest(
-                            connectorId = storage.connectorId,
-                            status = "PRINT_SUBMITTED",
-                            notes = "${printResult.details}. Physical completion is unconfirmed; do not automatically reprint."
-                        )
+        try {
+        for ((fileIdx, entry) in filesToPrint.sortedBy { it.fileIndex }.withIndex()) {
+            val dispatchId = if (filesToPrint.size > 1) "${jobId}_f${fileIdx + 1}" else jobId
+            val printResult = try {
+                printerEngine.dispatchPrintJob(
+                    jobId = dispatchId,
+                    spoolFile = File(entry.localSpoolPath),
+                    printer = targetPrinter,
+                    config = config
+                ) { page, total, progress ->
+                    addLog(
+                        LogLevel.SPOOLER,
+                        "PrintProgress",
+                        "Job $jobId file ${fileIdx + 1}/${filesToPrint.size} page $page/$total (${(progress * 100).toInt()}%)",
+                        jobId = jobId,
+                        printerId = targetPrinter.id
                     )
-                } catch (ignored: Exception) {}
-
-                Result.success(completedJob ?: job)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (unexpected: Throwable) {
+                PrintResult.Failure(
+                    jobId = dispatchId,
+                    errorCode = "DISPATCH_UNEXPECTED_ERROR",
+                    message = "${unexpected.javaClass.simpleName}: ${unexpected.message ?: "unexpected dispatch error"}",
+                    transport = targetPrinter.connectionType,
+                    cause = unexpected,
+                    deliveryUncertain = fileIdx > 0
+                )
             }
 
-            is PrintResult.Failure -> {
-                if (printResult.errorCode == "PRINT_UI_FOREGROUND_REQUIRED") {
-                    if (pendingForegroundUiJobs.add(jobId)) {
-                        addLog(LogLevel.WARN, "Print", "Job $jobId ready: open FLUXA Connector to display Android Print dialog.")
+            when (printResult) {
+                is PrintResult.Success -> {
+                    submittedCount++
+                    if (!printResult.physicalCompletionConfirmed) {
+                        allFilesConfirmedComplete = false
                     }
-                    updateJobState(jobId) { it.copy(state = JobState.READY) }
-                    Result.failure(Exception(printResult.message))
-                } else {
+                    lastSpoolerJobId = printResult.spoolerJobId ?: lastSpoolerJobId
+                    lastDetails = printResult.details
+                }
+
+                is PrintResult.Failure -> {
+                    val hardwareAlreadyTouched = fileIdx > 0 || printResult.deliveryUncertain
+                    if (printResult.errorCode == "PRINT_UI_FOREGROUND_REQUIRED" && !hardwareAlreadyTouched) {
+                        // Zero bytes sent: roll back SUBMITTING journal so foreground dialog can proceed when resumed
+                        jobStateStore.markFailed(jobId, printResult.errorCode, printResult.message, uncertain = false)
+                        jobStateStore.remove(jobId)
+                        jobStateStore.saveVerifiedFiles(jobId, filesToPrint)
+                        if (pendingForegroundUiJobs.add(jobId)) {
+                            addLog(
+                                LogLevel.WARN,
+                                "Print",
+                                "Job $jobId ready: open FLUXA Connector to display Android Print dialog.",
+                                jobId = jobId,
+                                printerId = targetPrinter.id
+                            )
+                        }
+                        updateJobState(jobId) { it.copy(state = JobState.READY) }
+                        return Result.failure(Exception(printResult.message))
+                    }
+
                     pendingForegroundUiJobs.remove(jobId)
-                    failJob(jobId, printResult.errorCode, printResult.message)
-                    addLog(LogLevel.ERROR, "PrintFailed", "Print failed on ${targetPrinter.name}: ${printResult.message}")
-                    Result.failure(Exception(printResult.message))
+                    jobStateStore.markFailed(jobId, printResult.errorCode, printResult.message, uncertain = hardwareAlreadyTouched)
+
+                    if (hardwareAlreadyTouched) {
+                        val note = "Partial/uncertain delivery (${fileIdx}/${filesToPrint.size} files sent) on ${targetPrinter.name}: ${printResult.message}"
+                        val lockedJob = updateJobState(jobId) {
+                            it.copy(
+                                state = JobState.PROCESSING,
+                                errorCode = printResult.errorCode,
+                                errorMessage = note,
+                                isPhysicalOutcomeUncertain = true,
+                                spoolerJobId = lastSpoolerJobId
+                            )
+                        }
+                        addLog(
+                            LogLevel.ERROR,
+                            "PrintUncertain",
+                            note,
+                            jobId = jobId,
+                            printerId = targetPrinter.id,
+                            transport = targetPrinter.connectionType.name,
+                            errorCategory = printResult.errorCode,
+                            failureReason = note
+                        )
+                        try {
+                            api.updateJobStatus(
+                                jobId,
+                                UpdateJobStatusRequest(
+                                    connectorId = storage.connectorId,
+                                    status = "PRINT_SUBMITTED",
+                                    printAttemptId = printAttemptId,
+                                    spoolerJobId = lastSpoolerJobId,
+                                    errorStage = "SUBMIT",
+                                    errorCode = printResult.errorCode,
+                                    completionConfidence = "AMBIGUOUS_AFTER_SUBMIT",
+                                    idempotencyKey = "$printAttemptId:PRINT_SUBMITTED:UNCERTAIN",
+                                    notes = note
+                                )
+                            )
+                        } catch (_: Exception) {}
+                        postJobEventSafe(
+                            jobId,
+                            "RECONCILIATION_REQUIRED",
+                            note,
+                            idempotencyKey = "$printAttemptId:RECONCILIATION_REQUIRED",
+                            extraMetadata = mapOf(
+                                "printAttemptId" to printAttemptId,
+                                "errorStage" to "SUBMIT",
+                                "errorCode" to printResult.errorCode,
+                                "completionConfidence" to "AMBIGUOUS_AFTER_SUBMIT"
+                            )
+                        )
+                        return Result.failure(Exception(note))
+                    } else {
+                        failJob(jobId, printResult.errorCode, printResult.message, inferCanonicalErrorStage(printResult.errorCode))
+                        addLog(
+                            LogLevel.ERROR,
+                            "PrintFailed",
+                            "Print failed pre-output on ${targetPrinter.name}: ${printResult.message}",
+                            jobId = jobId,
+                            printerId = targetPrinter.id,
+                            transport = targetPrinter.connectionType.name,
+                            errorCategory = printResult.errorCode,
+                            failureReason = printResult.message
+                        )
+                        return Result.failure(Exception(printResult.message))
+                    }
                 }
             }
         }
+        } finally {
+            leaseRenewalJob.cancel()
+        }
+
+        pendingForegroundUiJobs.remove(jobId)
+
+        // All files transferred cleanly. Always report PRINT_SUBMITTED after real transfer starts/completes.
+        val completionConfidence = if (allFilesConfirmedComplete) "VERIFIED_HARDWARE" else "UNCONFIRMED_TRANSPORT"
+        val submittedNotes = if (allFilesConfirmedComplete) {
+            "Submitted all $submittedCount file(s) to ${targetPrinter.name}; completion confirmed ($lastDetails)"
+        } else {
+            "$lastDetails (${submittedCount} file(s) submitted; physical completion unconfirmed — do not automatically reprint)"
+        }
+
+        try {
+            api.updateJobStatus(
+                jobId,
+                UpdateJobStatusRequest(
+                    connectorId = storage.connectorId,
+                    status = "PRINT_SUBMITTED",
+                    printAttemptId = printAttemptId,
+                    spoolerJobId = lastSpoolerJobId,
+                    completionConfidence = completionConfidence,
+                    idempotencyKey = "$printAttemptId:PRINT_SUBMITTED",
+                    notes = submittedNotes
+                )
+            )
+        } catch (_: Exception) {}
+
+        return if (allFilesConfirmedComplete) {
+            jobStateStore.markCompleted(jobId, lastSpoolerJobId)
+            val completedJob = updateJobState(jobId) {
+                it.copy(
+                    state = JobState.COMPLETED,
+                    isPhysicalOutcomeUncertain = false,
+                    spoolerJobId = lastSpoolerJobId
+                )
+            }
+            addLog(
+                LogLevel.SPOOLER,
+                "PrintCompleted",
+                "Job $jobId confirmed COMPLETED on ${targetPrinter.name} ($submittedCount file(s))",
+                jobId = jobId,
+                printerId = targetPrinter.id,
+                transport = targetPrinter.connectionType.name,
+                previousState = "PRINTING",
+                currentState = "COMPLETED"
+            )
+            try {
+                api.updateJobStatus(
+                    jobId,
+                    UpdateJobStatusRequest(
+                        connectorId = storage.connectorId,
+                        status = "COMPLETED",
+                        printAttemptId = printAttemptId,
+                        spoolerJobId = lastSpoolerJobId,
+                        completionConfidence = "VERIFIED_HARDWARE",
+                        idempotencyKey = "$printAttemptId:COMPLETED",
+                        notes = "Physical output confirmed completed on ${targetPrinter.name}"
+                    )
+                )
+            } catch (_: Exception) {}
+            Result.success(completedJob ?: job)
+        } else {
+            jobStateStore.markSubmitted(
+                jobId = jobId,
+                submittedFileCount = submittedCount,
+                totalFileCount = filesToPrint.size,
+                spoolerJobId = lastSpoolerJobId,
+                phase = LocalJobStateStore.DispatchPhase.SUBMITTED_UNCONFIRMED
+            )
+            val unconfirmedJob = updateJobState(jobId) {
+                it.copy(
+                    state = JobState.PROCESSING,
+                    isPhysicalOutcomeUncertain = true,
+                    spoolerJobId = lastSpoolerJobId
+                )
+            }
+            postJobEventSafe(
+                jobId,
+                "RECONCILIATION_REQUIRED",
+                "Submitted $submittedCount/${filesToPrint.size} file(s) over unconfirmed transport (${targetPrinter.connectionType}); verify physical output manually.",
+                idempotencyKey = "$printAttemptId:RECONCILIATION_REQUIRED",
+                extraMetadata = mapOf(
+                    "printAttemptId" to printAttemptId,
+                    "spoolerJobId" to lastSpoolerJobId,
+                    "completionConfidence" to "UNCONFIRMED_TRANSPORT"
+                )
+            )
+            addLog(
+                LogLevel.SPOOLER,
+                "PrintSubmitted",
+                "Job $jobId submitted ($submittedCount/${filesToPrint.size} file(s)) to ${targetPrinter.name}: physical output unconfirmed.",
+                jobId = jobId,
+                printerId = targetPrinter.id,
+                transport = targetPrinter.connectionType.name,
+                previousState = "PRINTING",
+                currentState = "PROCESSING"
+            )
+            Result.success(unconfirmedJob ?: job)
+        }
     }
 
-    private suspend fun executeClaimWithRetry(jobId: String, maxAttempts: Int = 3): Result<Unit> {
+    private suspend fun executeClaimWithRetry(
+        jobId: String,
+        printerId: String? = null,
+        maxAttempts: Int = 3
+    ): Result<CloudJobDto?> {
         var attempt = 0
         var backoffMs = 500L
 
         while (attempt < maxAttempts) {
             attempt++
             try {
-                val response = api.claimJob(jobId, ClaimJobRequest(connectorId = storage.connectorId))
+                val response = api.claimJob(
+                    jobId,
+                    ClaimJobRequest(connectorId = storage.connectorId, printerId = printerId)
+                )
                 if (response.isSuccessful) {
-                    return Result.success(Unit)
+                    return Result.success(response.body()?.job)
                 }
 
                 val code = response.code()
                 if (code == 409) {
-                    addLog(LogLevel.WARN, "Job", "Claim rejected (HTTP 409: already claimed by another connector)")
+                    addLog(
+                        LogLevel.WARN,
+                        "Job",
+                        "Claim rejected (HTTP 409: already claimed by another connector)",
+                        jobId = jobId,
+                        errorCategory = "CLAIM_CONFLICT"
+                    )
                     _jobs.update { list -> list.filterNot { it.id == jobId } }
                     return Result.failure(Exception("Job $jobId already claimed (HTTP 409)"))
                 } else if (code == 401) {
                     _connectionStatus.value = ConnectionStatus.ERROR
-                    addLog(LogLevel.ERROR, "Auth", "Unauthorized to claim job (HTTP 401)")
+                    addLog(LogLevel.ERROR, "Auth", "Unauthorized to claim job (HTTP 401)", jobId = jobId, errorCategory = "AUTH")
                     return Result.failure(Exception("Unauthorized (HTTP 401)"))
                 } else if (code == 404) {
-                    addLog(LogLevel.WARN, "Job", "Job no longer exists on cloud (HTTP 404)")
+                    addLog(LogLevel.WARN, "Job", "Job no longer exists on cloud (HTTP 404)", jobId = jobId, errorCategory = "NOT_FOUND")
                     _jobs.update { list -> list.filterNot { it.id == jobId } }
                     return Result.failure(Exception("Job not found (HTTP 404)"))
                 } else if (code in 500..599 && attempt < maxAttempts) {
@@ -818,15 +1347,30 @@ class NetworkConnectorRepository(
         }
     }
 
-    private suspend fun failJob(jobId: String, errorCode: String, errorMessage: String) {
+    private suspend fun failJob(
+        jobId: String,
+        errorCode: String,
+        errorMessage: String,
+        errorStage: String = inferCanonicalErrorStage(errorCode)
+    ) {
+        val redactedMessage = DiagnosticLogger.redact(errorMessage)
+        jobStateStore.markFailed(jobId, errorCode, redactedMessage, uncertain = false)
         updateJobState(jobId) {
             it.copy(
                 state = JobState.FAILED,
                 errorCode = errorCode,
-                errorMessage = errorMessage
+                errorMessage = redactedMessage
             )
         }
-        addLog(LogLevel.ERROR, "Error", "Job $jobId failed at $errorCode: $errorMessage")
+        addLog(
+            LogLevel.ERROR,
+            "Error",
+            "Job $jobId failed [$errorStage/$errorCode]: $redactedMessage",
+            jobId = jobId,
+            currentState = "FAILED",
+            errorCategory = errorCode,
+            failureReason = redactedMessage
+        )
 
         try {
             api.updateJobStatus(
@@ -834,11 +1378,13 @@ class NetworkConnectorRepository(
                 UpdateJobStatusRequest(
                     connectorId = storage.connectorId,
                     status = "FAILED",
+                    errorStage = errorStage,
                     errorCode = errorCode,
-                    notes = errorMessage
+                    idempotencyKey = "$jobId:FAILED:$errorCode",
+                    notes = redactedMessage
                 )
             )
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
     }
 
     private fun updateJobState(jobId: String, transform: (PrintJobItem) -> PrintJobItem): PrintJobItem? {
@@ -878,8 +1424,23 @@ class NetworkConnectorRepository(
             updateJobState(id) { it.copy(localSpoolPath = file.absolutePath, downloadProgress = 1f) }
             when (val result = printerEngine.dispatchPrintJob(id, file, target, PrintConfig())) {
                 is PrintResult.Success -> {
-                    addLog(LogLevel.SPOOLER, "TestSubmitted", result.details)
-                    Result.success(updateJobState(id) { it.copy(state = JobState.PROCESSING) }!!)
+                    addLog(
+                        LogLevel.SPOOLER,
+                        "TestSubmitted",
+                        result.details,
+                        jobId = id,
+                        printerId = target.id,
+                        transport = target.connectionType.name
+                    )
+                    Result.success(
+                        updateJobState(id) {
+                            it.copy(
+                                state = if (result.physicalCompletionConfirmed) JobState.COMPLETED else JobState.PROCESSING,
+                                isPhysicalOutcomeUncertain = !result.physicalCompletionConfirmed,
+                                spoolerJobId = result.spoolerJobId
+                            )
+                        }!!
+                    )
                 }
                 is PrintResult.Failure -> throw PrintPipelineException(result.errorCode, "TEST_PRINT", result.message, result.cause)
             }
@@ -909,16 +1470,26 @@ class NetworkConnectorRepository(
     }
 
     override suspend fun cancelJob(jobId: String): Result<Unit> {
+        jobStateStore.remove(jobId)
         spoolStorage.deleteSpoolFile(jobId)
         updateSpoolTelemetry()
         updateJobState(jobId) { it.copy(state = JobState.CANCELLED) }
-        addLog(LogLevel.WARN, "Queue", "Job $jobId was cancelled by operator.")
+        addLog(LogLevel.WARN, "Queue", "Job $jobId was cancelled by operator.", jobId = jobId, currentState = "CANCELLED")
         return Result.success(Unit)
     }
 
     override suspend fun retryJob(jobId: String): Result<Unit> {
-        updateJobState(jobId) { it.copy(state = JobState.QUEUED, errorCode = null, errorMessage = null) }
-        addLog(LogLevel.INFO, "Queue", "Job $jobId re-queued.")
+        // Explicit human operator retry resets anti-duplicate lock after operator inspected hardware
+        jobStateStore.remove(jobId)
+        updateJobState(jobId) {
+            it.copy(
+                state = JobState.QUEUED,
+                errorCode = null,
+                errorMessage = null,
+                isPhysicalOutcomeUncertain = false
+            )
+        }
+        addLog(LogLevel.INFO, "Queue", "Job $jobId manually re-queued by operator.", jobId = jobId, currentState = "QUEUED")
         scope.launch {
             claimAndDownloadJob(jobId)
         }
@@ -930,36 +1501,134 @@ class NetworkConnectorRepository(
         _telemetry.update { it.copy(spoolUsageBytes = usage) }
     }
 
-    private fun addLog(level: LogLevel, component: String, message: String): LogEntryItem {
+    private fun formatByteSize(bytes: Long): String = when {
+        bytes <= 0L -> "Unknown size"
+        bytes >= 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        else -> "${(bytes / 1024).coerceAtLeast(1)} KB"
+    }
+
+    private fun addLog(
+        level: LogLevel,
+        component: String,
+        message: String,
+        jobId: String? = null,
+        printerId: String? = null,
+        transport: String? = null,
+        currentState: String? = null,
+        previousState: String? = null,
+        errorCategory: String? = null,
+        failureReason: String? = null
+    ): LogEntryItem {
+        val safeMessage = DiagnosticLogger.redact(message)
+        val diagLevel = when (level) {
+            LogLevel.WARN -> DiagnosticLogger.Level.WARN
+            LogLevel.ERROR -> DiagnosticLogger.Level.ERROR
+            else -> DiagnosticLogger.Level.INFO
+        }
+        DiagnosticLogger.log(
+            level = diagLevel,
+            component = component,
+            event = component.uppercase(Locale.ROOT),
+            jobId = jobId,
+            connectorId = storage.connectorId,
+            printerId = printerId,
+            transport = transport,
+            currentState = currentState,
+            previousState = previousState,
+            errorCategory = errorCategory,
+            failureReason = failureReason ?: if (level == LogLevel.ERROR) safeMessage else null,
+            details = safeMessage
+        )
         val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
         val entry = LogEntryItem(
             id = "log_${System.currentTimeMillis()}_${(100..999).random()}",
             timestamp = sdf.format(Date()),
             level = level,
             component = component,
-            message = message
+            message = safeMessage
         )
         _activityLogs.update { listOf(entry) + it.take(200) }
         return entry
     }
 
     private fun mapCloudJob(dto: CloudJobDto): PrintJobItem {
-        val firstFile = dto.files.firstOrNull()
-        val fileSize = firstFile?.fileSize?.let { bytes ->
-            if (bytes >= 1024 * 1024) String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-            else "${bytes / 1024} KB"
-        } ?: "1.2 MB"
+        val persisted = jobStateStore.get(dto.id)
+        val rawFiles = if (dto.files.isNotEmpty()) {
+            dto.files.mapIndexed { index, fileDto ->
+                PrintJobFileItem(
+                    id = fileDto.id,
+                    fileIndex = index,
+                    fileName = fileDto.fileName,
+                    mimeType = fileDto.mimeType,
+                    fileSize = fileDto.fileSize,
+                    checksumSha256 = fileDto.checksumSha256,
+                    downloadUrl = fileDto.url ?: if (index == 0) dto.documentUrl else null
+                )
+            }
+        } else if (!dto.documentUrl.isNullOrBlank()) {
+            listOf(
+                PrintJobFileItem(
+                    id = "${dto.id}_f0",
+                    fileIndex = 0,
+                    fileName = dto.title ?: "Print Job ${dto.id.takeLast(6)}.pdf",
+                    mimeType = "application/pdf",
+                    fileSize = 0L,
+                    downloadUrl = dto.documentUrl
+                )
+            )
+        } else {
+            emptyList()
+        }
 
-        val checksum = firstFile?.checksumSha256
-        val downloadUrl = firstFile?.url ?: dto.documentUrl
+        val mappedFiles = rawFiles.map { item ->
+            val candidateFile = persisted?.verifiedFiles?.firstOrNull { it.fileIndex == item.fileIndex && it.fileId == item.id }
+                ?.localSpoolPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                ?: spoolStorage.getSpoolFileForEntry(dto.id, item.fileIndex, item.id)
+                ?: if (rawFiles.size == 1) spoolStorage.getSpoolFile(dto.id) else null
 
-        val existingSpool = spoolStorage.getSpoolFile(dto.id)
-        val hasVerifiedSpool = existingSpool != null && existingSpool.exists() && existingSpool.length() > 0 &&
-            (checksum.isNullOrBlank() || verifyLocalSha256(existingSpool, checksum))
+            val validOnDisk = candidateFile != null && candidateFile.exists() && candidateFile.length() > 0L &&
+                (item.checksumSha256.isNullOrBlank() || verifyLocalSha256(candidateFile, item.checksumSha256))
 
-        val incomingStatus = dto.status.uppercase()
-        val stateEnum = recoverJobState(incomingStatus, hasVerifiedSpool,
-            _useSystemPrintService.value || _printers.value.any { it.status == PrinterStatus.ONLINE })
+            if (validOnDisk) {
+                item.copy(
+                    fileSize = if (item.fileSize > 0L) item.fileSize else candidateFile!!.length(),
+                    calculatedSha256 = calculateSha256(candidateFile!!),
+                    localSpoolPath = candidateFile.absolutePath,
+                    verified = true
+                )
+            } else {
+                item
+            }
+        }
+
+        val firstFile = mappedFiles.firstOrNull()
+        val hasVerifiedSpool = mappedFiles.isNotEmpty() && mappedFiles.all { it.verified }
+        val aggregatedTotalBytes = mappedFiles.sumOf { it.fileSize }.takeIf { it > 0L } ?: 0L
+        val aggregatedDownloadedBytes = mappedFiles.filter { it.verified }.sumOf { it.fileSize }
+
+        val targetName = dto.printer?.name ?: "Auto Assigned"
+        val printerOutcome = if (_useSystemPrintService.value) {
+            PrinterSelectionOutcome.Selected(systemFallbackPrinter())
+        } else {
+            selectTargetPrinter(
+                targetPrinterId = dto.printerId,
+                targetMacAddress = dto.printer?.macAddress,
+                targetIpAddress = dto.printer?.ipAddress,
+                preferredName = targetName,
+                printers = _printers.value
+            )
+        }
+        val printerReady = printerOutcome is PrinterSelectionOutcome.Selected
+        val blockedByLocalDispatch = jobStateStore.shouldPreventAutoReprint(dto.id)
+
+        val incomingStatus = dto.status.uppercase(Locale.ROOT)
+        val stateEnum = recoverJobState(incomingStatus, hasVerifiedSpool, printerReady, blockedByLocalDispatch)
+        val uncertainOutcome = incomingStatus in listOf("PRINT_SUBMITTED", "PRINTING") ||
+            persisted?.dispatchPhase in setOf(
+                LocalJobStateStore.DispatchPhase.SUBMITTING,
+                LocalJobStateStore.DispatchPhase.SUBMITTED_UNCONFIRMED,
+                LocalJobStateStore.DispatchPhase.UNCERTAIN
+            )
 
         return PrintJobItem(
             id = dto.id,
@@ -970,15 +1639,20 @@ class NetworkConnectorRepository(
             color = dto.color,
             duplex = dto.duplex,
             mimeType = firstFile?.mimeType ?: "application/pdf",
-            fileSizeFormatted = fileSize,
-            totalBytes = firstFile?.fileSize ?: (if (hasVerifiedSpool) existingSpool!!.length() else 0L),
-            downloadedBytes = if (hasVerifiedSpool) existingSpool!!.length() else 0L,
-            checksumSha256 = checksum,
-            calculatedSha256 = if (hasVerifiedSpool) calculateSha256(existingSpool!!) else null,
-            downloadUrl = downloadUrl,
-            localSpoolPath = if (hasVerifiedSpool) existingSpool!!.absolutePath else null,
-            printerName = dto.printer?.name ?: "Auto Assigned",
-            downloadProgress = if (hasVerifiedSpool || stateEnum in listOf(JobState.COMPLETED, JobState.PROCESSING, JobState.PRINTING, JobState.READY)) 1f else 0f
+            fileSizeFormatted = formatByteSize(aggregatedTotalBytes),
+            totalBytes = aggregatedTotalBytes,
+            downloadedBytes = aggregatedDownloadedBytes,
+            checksumSha256 = firstFile?.checksumSha256,
+            calculatedSha256 = firstFile?.calculatedSha256,
+            downloadUrl = firstFile?.downloadUrl ?: dto.documentUrl,
+            localSpoolPath = if (hasVerifiedSpool) firstFile?.localSpoolPath else null,
+            printerName = targetName,
+            downloadProgress = if (hasVerifiedSpool || stateEnum in listOf(JobState.COMPLETED, JobState.PROCESSING, JobState.PRINTING, JobState.READY)) 1f else 0f,
+            files = mappedFiles,
+            targetPrinterId = dto.printerId,
+            printAttemptId = persisted?.printAttemptId ?: dto.currentPrintAttemptId,
+            spoolerJobId = persisted?.spoolerJobId ?: dto.lastSpoolerJobId,
+            isPhysicalOutcomeUncertain = uncertainOutcome
         )
     }
 
@@ -1035,10 +1709,10 @@ class NetworkConnectorRepository(
     private fun startAutoSyncPolling() {
         scope.launch {
             while (isActive) {
-                if (storage.isPaired()) {
+                if (storage.isPaired() && (System.currentTimeMillis() - lastSyncCompletedAtMs) >= 4_000L) {
                     syncCloudNow()
                 }
-                delay(3000)
+                delay(5000)
             }
         }
     }
@@ -1054,9 +1728,11 @@ class NetworkConnectorRepository(
     }
 
     private fun updateSystemTelemetry() {
-        val intentFilter = android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
-        val batteryStatus = context.registerReceiver(null, intentFilter)
-        
+        val batteryStatus = runCatching {
+            val intentFilter = android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            context.registerReceiver(null, intentFilter)
+        }.getOrNull()
+
         val batteryPct = batteryStatus?.let { intent ->
             val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
             val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
@@ -1068,16 +1744,23 @@ class NetworkConnectorRepository(
             status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || status == android.os.BatteryManager.BATTERY_STATUS_FULL
         } ?: false
 
-        val activityManager = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-        val memoryInfo = android.app.ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memoryInfo)
-        val totalMemMb = (memoryInfo.totalMem / (1024 * 1024)).toInt()
-        val availMemMb = (memoryInfo.availMem / (1024 * 1024)).toInt()
-        val usedMemMb = totalMemMb - availMemMb
+        val activityManager = runCatching {
+            context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        }.getOrNull()
+        val (totalMemMb, usedMemMb) = if (activityManager != null) {
+            val memoryInfo = android.app.ActivityManager.MemoryInfo()
+            activityManager.getMemoryInfo(memoryInfo)
+            val total = (memoryInfo.totalMem / (1024 * 1024)).toInt()
+            val avail = (memoryInfo.availMem / (1024 * 1024)).toInt()
+            total to (total - avail)
+        } else {
+            0 to 0
+        }
 
-        val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        val activeNetwork = cm.activeNetwork
-        val caps = cm.getNetworkCapabilities(activeNetwork)
+        val cm = runCatching {
+            context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        }.getOrNull()
+        val caps = runCatching { cm?.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
         val networkType = when {
             caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
             caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular"

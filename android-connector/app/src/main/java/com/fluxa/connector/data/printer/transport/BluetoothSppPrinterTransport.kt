@@ -11,8 +11,10 @@ import com.fluxa.connector.domain.model.PrinterStatus
 import com.fluxa.connector.domain.printer.PrintConfig
 import com.fluxa.connector.domain.printer.PrintResult
 import com.fluxa.connector.domain.printer.PrinterEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -70,21 +72,44 @@ class BluetoothSppPrinterTransport(
             return@withContext PrintResult.Failure(jobId, "BLUETOOTH_PERMISSION_DENIED", "Grant Nearby Devices permission using Discover in Devices.", transportType)
         }
         var socket: BluetoothSocket? = null
+        var totalBytesTransferred = 0L
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter()
             if (adapter == null || !adapter.isEnabled) return@withContext PrintResult.Failure(
                 jobId, "BLUETOOTH_DISABLED", "Bluetooth is disabled or unavailable", transportType)
             val device = findBluetoothDevice(adapter, printer.macAddress) ?: return@withContext PrintResult.Failure(
                 jobId, "DEVICE_NOT_PAIRED", "Pair ${printer.name} in Android Bluetooth settings first", transportType)
+            if (device.type == BluetoothDevice.DEVICE_TYPE_LE) {
+                return@withContext PrintResult.Failure(
+                    jobId,
+                    "BLUETOOTH_BLE_UNSUPPORTED",
+                    "BLE-only device '${printer.name}' does not support Classic RFCOMM SPP printing",
+                    transportType
+                )
+            }
             socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
             if (android.os.Build.VERSION.SDK_INT < 31 || androidx.core.content.ContextCompat.checkSelfPermission(
                 context, android.Manifest.permission.BLUETOOTH_SCAN) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 adapter.cancelDiscovery()
             }
-            socket.connect()
+            try {
+                withTimeout(8_000L) {
+                    socket.connect()
+                }
+            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                runCatching { socket.close() }
+                return@withContext PrintResult.Failure(
+                    jobId,
+                    "BLUETOOTH_CONNECT_TIMEOUT",
+                    "Timed out connecting via Classic SPP to ${printer.name}",
+                    transportType,
+                    isRetryable = true,
+                    cause = timeout
+                )
+            }
 
             val outputStream = socket.outputStream
-            var totalBytesTransferred = 0L
+            val totalLen = spoolFile.length().coerceAtLeast(1L)
             // RFCOMM carries bytes; the independently selected driver prepares their format.
             spoolFile.inputStream().use { input ->
                 val buffer = ByteArray(4096)
@@ -92,7 +117,7 @@ class BluetoothSppPrinterTransport(
                 while (input.read(buffer).also { count = it } != -1) {
                     outputStream.write(buffer, 0, count)
                     totalBytesTransferred += count
-                    onProgress(1, 1, totalBytesTransferred.toFloat() / spoolFile.length())
+                    onProgress(1, 1, totalBytesTransferred.toFloat() / totalLen)
                 }
                 outputStream.flush()
             }
@@ -102,28 +127,37 @@ class BluetoothSppPrinterTransport(
                 pagesPrinted = 0,
                 transport = transportType,
                 bytesTransferred = totalBytesTransferred,
-                details = "Transferred $totalBytesTransferred ${config.documentFormat} bytes via Bluetooth; physical output is not confirmed"
+                details = "Transferred $totalBytesTransferred ${config.documentFormat} bytes via Bluetooth; physical output is not confirmed",
+                physicalCompletionConfirmed = false
             )
         } catch (e: SecurityException) {
             PrintResult.Failure(jobId, "BLUETOOTH_PERMISSION_DENIED", "Bluetooth permission was denied or revoked: ${e.message}", transportType, cause = e)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
+            val partial = totalBytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "BLUETOOTH_COMMUNICATION_ERROR",
-                message = "Bluetooth socket error communicating with ${printer.name}: ${e.localizedMessage}",
+                message = if (partial) {
+                    "Bluetooth socket error after $totalBytesTransferred bytes to ${printer.name}: ${e.localizedMessage}; inspect printer before retrying"
+                } else {
+                    "Bluetooth socket error communicating with ${printer.name}: ${e.localizedMessage}"
+                },
                 transport = transportType,
-                isRetryable = true,
-                cause = e
+                isRetryable = !partial,
+                cause = e,
+                deliveryUncertain = partial
             )
         } catch (e: Exception) {
+            val partial = totalBytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "BLUETOOTH_ERROR",
                 message = "TRANSFER/BLUETOOTH_ERROR: ${e.javaClass.simpleName}: ${e.localizedMessage}",
                 transport = transportType,
-                cause = e
+                cause = e,
+                deliveryUncertain = partial
             )
         } finally {
             try {

@@ -37,7 +37,7 @@ class UsbOtgPrinterTransport(
         val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
             ?: return@withContext PrinterStatus.OFFLINE
 
-        val targetDevice = findUsbDevice(usbManager, printer.macAddress)
+        val targetDevice = findUsbDevice(usbManager, printer)
         if (targetDevice != null && usbManager.hasPermission(targetDevice)) PrinterStatus.ONLINE else PrinterStatus.OFFLINE
     }
 
@@ -69,7 +69,7 @@ class UsbOtgPrinterTransport(
                 transport = transportType
             )
 
-        val usbDevice = findUsbDevice(usbManager, printer.macAddress)
+        val usbDevice = findUsbDevice(usbManager, printer)
             ?: return@withContext PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "USB_DISCONNECTED",
@@ -89,6 +89,7 @@ class UsbOtgPrinterTransport(
 
         var connection: UsbDeviceConnection? = null
         var usbInterface: UsbInterface? = null
+        var totalBytesTransferred = 0L
 
         try {
             connection = usbManager.openDevice(usbDevice)
@@ -127,7 +128,7 @@ class UsbOtgPrinterTransport(
 
             check(connection.claimInterface(usbInterface, true)) { "Could not claim USB printer interface" }
 
-            var totalBytesTransferred = 0L
+            val totalLen = spoolFile.length().coerceAtLeast(1L)
             // Only the selected driver prepares printer-language bytes. USB does not render.
             spoolFile.inputStream().use { input ->
                 val buffer = ByteArray(4096)
@@ -140,7 +141,7 @@ class UsbOtgPrinterTransport(
                         offset += written
                         totalBytesTransferred += written
                     }
-                    onProgress(1, 1, totalBytesTransferred.toFloat() / spoolFile.length())
+                    onProgress(1, 1, totalBytesTransferred.toFloat() / totalLen)
                 }
             }
 
@@ -149,15 +150,18 @@ class UsbOtgPrinterTransport(
                 pagesPrinted = 0,
                 transport = transportType,
                 bytesTransferred = totalBytesTransferred,
-                details = "Transferred $totalBytesTransferred ${config.documentFormat} bytes via USB; physical output is not confirmed"
+                details = "Transferred $totalBytesTransferred ${config.documentFormat} bytes via USB; physical output is not confirmed",
+                physicalCompletionConfirmed = false
             )
         } catch (e: Exception) {
+            val partial = totalBytesTransferred > 0L
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "USB_TRANSFER_FAILED",
                 message = "TRANSFER/USB_TRANSFER_FAILED: ${e.javaClass.simpleName}: ${e.localizedMessage}",
                 transport = transportType,
-                cause = e
+                cause = e,
+                deliveryUncertain = partial
             )
         } finally {
             try {
@@ -167,10 +171,26 @@ class UsbOtgPrinterTransport(
         }
     }
 
-    private fun findUsbDevice(usbManager: UsbManager, macOrName: String): UsbDevice? {
+    private fun findUsbDevice(usbManager: UsbManager, printer: PrinterDeviceItem): UsbDevice? {
+        val macOrName = printer.macAddress
+        val parsedVidPid: Pair<Int, Int>? = if (macOrName.startsWith("USB:", ignoreCase = true)) {
+            val parts = macOrName.split(':')
+            if (parts.size >= 3) {
+                val vid = parts[1].toIntOrNull(16)
+                val pid = parts[2].toIntOrNull(16)
+                if (vid != null && pid != null) vid to pid else null
+            } else null
+        } else null
+
         return usbManager.deviceList.values.firstOrNull { device ->
+            val permitted = usbManager.hasPermission(device)
+            val safeSerial = if (permitted) runCatching { device.serialNumber }.getOrNull() else null
             device.deviceName == macOrName ||
-                (usbManager.hasPermission(device) && device.serialNumber == macOrName)
+                (safeSerial != null && safeSerial == macOrName) ||
+                (printer.usbVendorId != null && printer.usbProductId != null &&
+                    device.vendorId == printer.usbVendorId && device.productId == printer.usbProductId &&
+                    (printer.usbSerialNumber == null || safeSerial == null || safeSerial == printer.usbSerialNumber)) ||
+                (parsedVidPid != null && device.vendorId == parsedVidPid.first && device.productId == parsedVidPid.second)
         }
     }
 }

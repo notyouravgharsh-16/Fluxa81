@@ -67,7 +67,7 @@ export async function verifyOtpForReviewAction(otp: string) {
     }
 
     let result: any = null;
-    const isStatusPending = ["DRAFT", "QUEUED", "OTP_GENERATED", "READY"].includes(currentJob.status);
+    const isStatusPending = ["DRAFT", "QUEUED", "OTP_GENERATED", "PROCESSING", "READY"].includes(currentJob.status);
 
     if (isStatusPending) {
       const transactionResults = await prisma.$transaction([
@@ -317,10 +317,10 @@ export async function testPrintAction(printerId: string) {
       actorUserId: session.userId,
       employeeName: user.name || user.email,
     });
-    return { success: true, ...result };
+    return { ...result, success: true as const };
   } catch (error: any) {
     unstable_rethrow(error);
-    return { success: false, error: error.message || "Failed to trigger test print" };
+    return { success: false as const, error: error.message || "Failed to trigger test print" };
   }
 }
 

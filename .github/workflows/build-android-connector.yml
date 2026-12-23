@@ -11,10 +11,13 @@ on:
       - '.github/workflows/build-android-connector.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-android:
     name: Build & Validate Android Connector (Debug APK)
-    runs-on: ubuntu-22.04   # x86_64 GitHub‑hosted runner
+    runs-on: ubuntu-latest
 
     defaults:
       run:
@@ -28,17 +31,14 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: 17
+          java-version: '17'
           cache: 'gradle'
 
       - name: Make Gradlew Executable
         run: chmod +x gradlew
 
-      - name: Run Android Unit Tests & Lint
-        run: ./gradlew testDebugUnitTest --no-daemon
-
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Run Android Unit Tests, Lint & Build Debug APK
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -46,3 +46,13 @@ jobs:
           name: FLUXA-Android-Connector-debug
           path: android-connector/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Upload Android Test & Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUXA-Android-Connector-reports
+          path: |
+            android-connector/app/build/reports/tests/testDebugUnitTest/**
+            android-connector/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore

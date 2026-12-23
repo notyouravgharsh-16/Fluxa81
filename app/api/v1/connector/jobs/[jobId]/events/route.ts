@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifyOrganizationApiKey, recordJobEvent } from "@/services/connector/connector-service";
-import { prisma } from "@/database/client";
+import {
+  verifyOrganizationApiKey,
+  recordJobEvent,
+  resolveConnectorForApiRequest,
+} from "@/services/connector/connector-service";
 
 export async function POST(
   req: NextRequest,
@@ -17,7 +20,7 @@ export async function POST(
     const body = await req.json();
     const { event, metadata, note, connectorId } = body;
 
-    if (!connectorId) {
+    if (!connectorId || typeof connectorId !== "string" || !connectorId.trim()) {
       return NextResponse.json({ error: "Missing connectorId" }, { status: 400 });
     }
 
@@ -25,22 +28,34 @@ export async function POST(
       return NextResponse.json({ error: "Missing event name" }, { status: 400 });
     }
 
-    // Resolve canonical connector ID for this authenticated terminal
-    const canonicalConnector = await prisma.connector.findFirst({
-      where: {
-        organizationId: auth.organization.id,
-        OR: [
-          { apiKeyId: auth.apiKeyId },
-          { id: connectorId },
-        ],
-      },
-    });
-    const effectiveConnectorId = canonicalConnector ? canonicalConnector.id : connectorId;
+    const connector = await resolveConnectorForApiRequest(
+      auth.organization.id,
+      auth.apiKeyId,
+      connectorId.trim()
+    );
 
-    const jobEvent = await recordJobEvent(auth.organization.id, effectiveConnectorId, jobId, event, metadata, note);
+    const jobEvent = await recordJobEvent(
+      auth.organization.id,
+      connector.id,
+      jobId,
+      event,
+      metadata,
+      note
+    );
     return NextResponse.json({ success: true, event: jobEvent });
   } catch (error: any) {
+    const msg = error?.message || "Event recording failed";
+    if (
+      msg === "CONNECTOR_ORGANIZATION_MISMATCH" ||
+      msg === "CONNECTOR_IDENTITY_CONFLICT" ||
+      msg === "JOB_CLAIMED_BY_ANOTHER_CONNECTOR"
+    ) {
+      return NextResponse.json({ error: msg, code: msg }, { status: 403 });
+    }
+    if (msg === "Job not found") {
+      return NextResponse.json({ error: "Job not found", code: "JOB_NOT_FOUND" }, { status: 404 });
+    }
     console.error("Job event recording error:", error);
-    return NextResponse.json({ error: error.message || "Event recording failed" }, { status: 400 });
+    return NextResponse.json({ error: msg }, { status: 400 });
   }
 }

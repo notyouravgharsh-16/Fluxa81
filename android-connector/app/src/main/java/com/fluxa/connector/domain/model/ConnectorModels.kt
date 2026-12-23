@@ -36,6 +36,36 @@ enum class PrinterStatus {
     ERROR
 }
 
+/**
+ * Capability-driven readiness stages separating discovery from print readiness.
+ */
+enum class PrinterReadinessState {
+    DISCOVERED,
+    REACHABLE,
+    CONFIGURED,
+    READY,
+    BUSY,
+    OFFLINE,
+    UNSUPPORTED,
+    DRIVER_REQUIRED
+}
+
+/**
+ * Ordered file metadata and local spool integrity state for multi-file print jobs.
+ */
+data class PrintJobFileItem(
+    val id: String,
+    val fileIndex: Int,
+    val fileName: String,
+    val mimeType: String,
+    val fileSize: Long = 0L,
+    val checksumSha256: String? = null,
+    val calculatedSha256: String? = null,
+    val downloadUrl: String? = null,
+    val localSpoolPath: String? = null,
+    val verified: Boolean = false
+)
+
 enum class PrinterConnectionType {
     NETWORK_IP,
     IPP,
@@ -85,13 +115,26 @@ data class PrintJobItem(
     val errorMessage: String? = null,
     val attemptCount: Int = 0,
     val createdAtFormatted: String = "Recent",
-    val updatedAtTimestamp: Long = System.currentTimeMillis()
+    val updatedAtTimestamp: Long = System.currentTimeMillis(),
+    val files: List<PrintJobFileItem> = emptyList(),
+    val targetPrinterId: String? = null,
+    val printAttemptId: String? = null,
+    val spoolerJobId: String? = null,
+    val isPhysicalOutcomeUncertain: Boolean = false,
+    val paperSize: String = "A4",
+    val orientation: String = "PORTRAIT",
+    val pageRange: String? = null
 ) {
     // UI compatibility getters
     val status: JobState get() = state
     val progress: Float get() = downloadProgress
     val errorReason: String? get() = errorMessage
-    val isFileAvailable: Boolean get() = !localSpoolPath.isNullOrBlank() && java.io.File(localSpoolPath).exists()
+    val isFileAvailable: Boolean
+        get() = if (files.isNotEmpty()) {
+            files.all { !it.localSpoolPath.isNullOrBlank() && java.io.File(it.localSpoolPath).exists() && it.verified }
+        } else {
+            !localSpoolPath.isNullOrBlank() && java.io.File(localSpoolPath).exists()
+        }
     val isPreviewAvailable: Boolean get() = isFileAvailable
 }
 
@@ -116,7 +159,13 @@ data class PrinterDeviceItem(
     val secure: Boolean = false,
     val bluetoothClassMajor: Int? = null,
     val bluetoothHasRenderService: Boolean = false,
-    val bluetoothServiceUuids: Set<String> = emptySet()
+    val bluetoothServiceUuids: Set<String> = emptySet(),
+    val readinessState: PrinterReadinessState = PrinterReadinessState.DISCOVERED,
+    val readinessReason: String? = null,
+    val usbVendorId: Int? = null,
+    val usbProductId: Int? = null,
+    val usbSerialNumber: String? = null,
+    val capabilities: com.fluxa.connector.domain.printer.PrinterCapabilities? = null
 )
 
 data class LogEntryItem(

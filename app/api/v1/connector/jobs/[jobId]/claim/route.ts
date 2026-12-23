@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifyOrganizationApiKey, claimPrintJob } from "@/services/connector/connector-service";
-import { prisma } from "@/database/client";
+import {
+  verifyOrganizationApiKey,
+  claimPrintJob,
+  resolveConnectorForApiRequest,
+} from "@/services/connector/connector-service";
 
 export async function POST(
   req: NextRequest,
@@ -21,37 +24,45 @@ export async function POST(
     connectorId = body.connectorId;
     const printerId = body.printerId;
 
-    if (!connectorId) {
+    if (!connectorId || typeof connectorId !== "string" || !connectorId.trim()) {
       return NextResponse.json({ error: "Missing connectorId" }, { status: 400 });
     }
 
-    // Resolve canonical connector ID for this authenticated terminal
-    const canonicalConnector = await prisma.connector.findFirst({
-      where: {
-        organizationId: auth.organization.id,
-        OR: [
-          { apiKeyId: auth.apiKeyId },
-          { id: connectorId },
-        ],
-      },
-    });
-    const effectiveConnectorId = canonicalConnector ? canonicalConnector.id : connectorId;
+    const connector = await resolveConnectorForApiRequest(
+      auth.organization.id,
+      auth.apiKeyId,
+      connectorId.trim()
+    );
 
-    const job = await claimPrintJob(auth.organization.id, effectiveConnectorId, jobId, printerId);
+    const job = await claimPrintJob(auth.organization.id, connector.id, jobId, printerId);
     return NextResponse.json({ success: true, job });
   } catch (error: any) {
-    if (error.message === "JOB_ALREADY_CLAIMED") {
-      return NextResponse.json({ error: "Job already claimed by another connector", code: "CLAIMED" }, { status: 409 });
+    const msg = error?.message || "Claim failed";
+    if (msg === "JOB_ALREADY_CLAIMED") {
+      return NextResponse.json(
+        { error: "Job already claimed by another connector", code: "CLAIMED" },
+        { status: 409 }
+      );
     }
-    if (error.message === "No online printers available on this connector to auto-assign") {
-      console.warn(`[CLAIM_RECOVERABLE_WAITING] Job ${jobId} waiting on connector ${connectorId}: No online printers available to auto-assign.`);
-      return NextResponse.json({ 
-        error: "No online printers available on this connector to auto-assign", 
-        code: "NO_ONLINE_PRINTERS",
-        recoverable: true 
-      }, { status: 422 });
+    if (msg.startsWith("JOB_TERMINAL_STATE:") || msg.startsWith("JOB_REQUIRES_MANUAL_RECOVERY:") || msg.startsWith("JOB_NOT_RELEASED:")) {
+      const code = msg.split(":", 1)[0];
+      return NextResponse.json({ error: msg, code }, { status: 409 });
+    }
+    if (
+      msg === "CONNECTOR_ORGANIZATION_MISMATCH" ||
+      msg === "CONNECTOR_IDENTITY_CONFLICT" ||
+      msg === "CONNECTOR_NOT_ASSIGNED_TO_PRINTER" ||
+      msg === "PRINTER_NOT_IN_ORGANIZATION"
+    ) {
+      return NextResponse.json({ error: msg, code: msg }, { status: 403 });
+    }
+    if (msg === "Job not found") {
+      return NextResponse.json({ error: "Job not found", code: "JOB_NOT_FOUND" }, { status: 404 });
+    }
+    if (msg.startsWith("BINARY_MISSING")) {
+      return NextResponse.json({ error: msg, code: "BINARY_MISSING" }, { status: 410 });
     }
     console.error("Job claim error:", error);
-    return NextResponse.json({ error: error.message || "Claim failed" }, { status: 400 });
+    return NextResponse.json({ error: msg }, { status: 400 });
   }
 }

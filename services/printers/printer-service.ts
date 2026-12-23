@@ -126,6 +126,7 @@ const discoveryUpsertSchema = z.object({
   macAddress: z.string().min(1),
   connectionType: z.enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"]).default("NETWORK_IP"),
   supportedFileTypes: z.array(z.string()).optional(),
+  connectorId: z.string().optional(),
 });
 
 export async function updatePrinterTelemetry(id: string, data: any) {
@@ -151,31 +152,59 @@ export async function updatePrinterTelemetry(id: string, data: any) {
 }
 
 export async function upsertPrinterFromDiscovery(organizationId: string, printerData: any) {
-  // This is called by the Desktop Connector or spooler agent
+  // Called by Desktop/Android Connector discovery & heartbeat
   const validated = discoveryUpsertSchema.parse(printerData);
-  
-  const printer = await prisma.printer.upsert({
-    where: { 
+
+  const existing = await prisma.printer.findUnique({
+    where: {
       organizationId_macAddress: {
         organizationId,
-        macAddress: validated.macAddress
-      }
+        macAddress: validated.macAddress,
+      },
+    },
+  });
+
+  let nextStatus: "ONLINE" | "BUSY" = "ONLINE";
+  if (existing) {
+    const activeJobsCount = await prisma.printJob.count({
+      where: {
+        organizationId,
+        printerId: existing.id,
+        status: { in: ["CLAIMED", "PROCESSING", "PRINT_SUBMITTED", "PRINTING"] },
+      },
+    });
+    if (activeJobsCount > 0 || existing.status === "BUSY") {
+      nextStatus = activeJobsCount > 0 ? "BUSY" : "ONLINE";
+    }
+  }
+
+  const printer = await prisma.printer.upsert({
+    where: {
+      organizationId_macAddress: {
+        organizationId,
+        macAddress: validated.macAddress,
+      },
     },
     update: {
       ...validated,
       lastSeenAt: new Date(),
-      status: "ONLINE", // If it's being discovered, it's online
+      status: nextStatus,
+      deletedAt: null,
     },
     create: {
       organizationId,
       ...validated,
       status: "ONLINE",
       lastSeenAt: new Date(),
-    }
+    },
   });
 
-  // Automatically trigger verified jobs for this organization now that a printer is online
-  await processWaitingJobs(organizationId).catch(err => console.error("Auto-process waiting jobs after discovery failed:", err));
+  if (printer.status === "ONLINE") {
+    // Automatically trigger verified/waiting jobs now that an idle printer is online.
+    await processWaitingJobs(organizationId).catch((err) =>
+      console.error("Auto-process waiting jobs after discovery failed:", err)
+    );
+  }
 
   return printer;
 }

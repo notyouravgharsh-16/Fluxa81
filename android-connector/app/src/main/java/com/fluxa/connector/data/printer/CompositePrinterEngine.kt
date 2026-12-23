@@ -81,9 +81,10 @@ class CompositePrinterEngine(
             val source = DocumentFormat.detect(spoolFile)
             stage = "CAPABILITIES"
             val capabilities = engine.discoverCapabilities(effectivePrinter)
-            val plan = PrinterDriver.plan(effectivePrinter, capabilities, source, config)
+            val printerWithCaps = effectivePrinter.copy(capabilities = capabilities)
+            val plan = PrinterDriver.plan(printerWithCaps, capabilities, source, config)
             stage = "CONVERSION"
-            prepared = DocumentPreparer.prepare(spoolFile, effectivePrinter, plan)
+            prepared = DocumentPreparer.prepare(spoolFile, printerWithCaps, plan, config)
             stage = "TRANSFER"
             var totalBytes = 0L
             var lastResult: PrintResult.Success? = null
@@ -93,7 +94,7 @@ class CompositePrinterEngine(
                 when (val stepResult = engine.print(
                     jobId,
                     prepared.file,
-                    effectivePrinter,
+                    printerWithCaps,
                     config.copy(
                         copies = if (submissions == 1) config.copies else 1,
                         documentFormat = plan.outputMimeType

@@ -1,5 +1,6 @@
 package com.fluxa.connector.data.download
 
+import com.fluxa.connector.util.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -54,28 +55,38 @@ class FileDownloader(
     ): DownloadResult = withContext(Dispatchers.IO) {
         var responseToClose: okhttp3.Response? = null
         try {
-        val requestBuilder = Request.Builder()
-            .url(downloadUrl)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .get()
+            val requestBuilder = Request.Builder()
+                .url(downloadUrl)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
+                .get()
 
-        if (!token.isNullOrBlank()) {
-            requestBuilder.header("x-api-key", token)
-        }
-        if (!terminalId.isNullOrBlank()) {
-            requestBuilder.header("x-terminal-id", terminalId)
-            requestBuilder.header("x-connector-id", terminalId)
-        }
+            if (!token.isNullOrBlank()) {
+                requestBuilder.header("x-api-key", token)
+            }
+            if (!terminalId.isNullOrBlank()) {
+                requestBuilder.header("x-terminal-id", terminalId)
+                requestBuilder.header("x-connector-id", terminalId)
+            }
 
-        val request = requestBuilder.build()
+            val request = requestBuilder.build()
 
-            val response = okHttpClient.newCall(request).execute().also { responseToClose = it }
+            val response = try {
+                okHttpClient.newCall(request).execute().also { responseToClose = it }
+            } catch (e: IOException) {
+                targetTempFile.delete()
+                return@withContext DownloadResult.Failure(
+                    message = "Connection failed while opening download stream: ${DiagnosticLogger.redact(e.localizedMessage)}",
+                    stage = DownloadFailureStage.CONNECTING,
+                    cause = e
+                )
+            }
+
             if (!response.isSuccessful) {
                 val errBody = try { response.body?.string()?.take(300) } catch (_: Exception) { "" }
                 targetTempFile.delete()
                 return@withContext DownloadResult.Failure(
-                    message = "HTTP ${response.code}: ${response.message}. Response snippet: $errBody",
+                    message = "HTTP ${response.code}: ${response.message}. Response snippet: ${DiagnosticLogger.redact(errBody)}",
                     stage = DownloadFailureStage.CONNECTING,
                     httpCode = response.code
                 )
@@ -86,7 +97,7 @@ class FileDownloader(
                 val errorSnippet = try { response.body?.string()?.take(300) } catch (_: Exception) { "" }
                 targetTempFile.delete()
                 return@withContext DownloadResult.Failure(
-                    message = "Invalid download Content-Type '$contentType'. Expected binary payload (application/pdf or image/*). Response snippet: $errorSnippet",
+                    message = "Invalid download Content-Type '$contentType'. Expected binary payload (application/pdf or image/*). Response snippet: ${DiagnosticLogger.redact(errorSnippet)}",
                     stage = DownloadFailureStage.CONNECTING,
                     httpCode = response.code
                 )
@@ -103,29 +114,84 @@ class FileDownloader(
 
             val contentLength = body.contentLength()
             val headerChecksum = response.header("X-Content-SHA256")
+            if (!expectedSha256.isNullOrBlank() && !headerChecksum.isNullOrBlank()) {
+                val cloudBytes = parseSha256ToBytes(expectedSha256)
+                val headerBytes = parseSha256ToBytes(headerChecksum)
+                if (cloudBytes == null || headerBytes == null || !MessageDigest.isEqual(cloudBytes, headerBytes)) {
+                    targetTempFile.delete()
+                    return@withContext DownloadResult.Failure(
+                        message = "Checksum metadata mismatch between cloud job manifest ($expectedSha256) and HTTP header ($headerChecksum)",
+                        stage = DownloadFailureStage.CHECKSUM_MISMATCH,
+                        httpCode = response.code
+                    )
+                }
+            }
             val targetChecksum = expectedSha256?.takeIf { it.isNotBlank() } ?: headerChecksum?.takeIf { it.isNotBlank() }
 
             val digest = MessageDigest.getInstance("SHA-256")
             var totalBytesRead = 0L
 
+            targetTempFile.parentFile?.mkdirs()
             body.byteStream().use { inputStream ->
-                FileOutputStream(targetTempFile).use { outputStream ->
-                    val buffer = ByteArray(16 * 1024) // 16 KB buffer
-                    var bytesRead: Int
+                val out = try {
+                    FileOutputStream(targetTempFile)
+                } catch (e: IOException) {
+                    targetTempFile.delete()
+                    return@withContext DownloadResult.Failure(
+                        message = "Cannot open temporary spool file for writing: ${e.localizedMessage}",
+                        stage = DownloadFailureStage.DISK_WRITE,
+                        cause = e
+                    )
+                }
 
-                    while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                        outputStream.write(buffer, 0, bytesRead)
+                out.use { outputStream ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val bytesRead = try {
+                            inputStream.read(buffer)
+                        } catch (e: IOException) {
+                            targetTempFile.delete()
+                            return@withContext DownloadResult.Failure(
+                                message = "Download interrupted after $totalBytesRead bytes: ${DiagnosticLogger.redact(e.localizedMessage)}",
+                                stage = DownloadFailureStage.STREAMING,
+                                cause = e
+                            )
+                        }
+                        if (bytesRead == -1) break
+
+                        try {
+                            outputStream.write(buffer, 0, bytesRead)
+                        } catch (e: IOException) {
+                            targetTempFile.delete()
+                            return@withContext DownloadResult.Failure(
+                                message = "Disk write error after $totalBytesRead bytes: ${e.localizedMessage}",
+                                stage = DownloadFailureStage.DISK_WRITE,
+                                cause = e
+                            )
+                        }
                         digest.update(buffer, 0, bytesRead)
                         totalBytesRead += bytesRead
 
                         val progress = if (contentLength > 0) {
                             (totalBytesRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
+                        } else if (expectedBytes != null && expectedBytes > 0) {
+                            (totalBytesRead.toFloat() / expectedBytes.toFloat()).coerceIn(0f, 1f)
                         } else {
                             0f
                         }
-                        onProgress(totalBytesRead, contentLength, progress)
+                        onProgress(totalBytesRead, if (contentLength > 0) contentLength else (expectedBytes ?: -1L), progress)
                     }
-                    outputStream.flush()
+                    try {
+                        outputStream.flush()
+                        outputStream.fd.sync()
+                    } catch (e: IOException) {
+                        targetTempFile.delete()
+                        return@withContext DownloadResult.Failure(
+                            message = "Failed flushing spooled file to storage: ${e.localizedMessage}",
+                            stage = DownloadFailureStage.DISK_WRITE,
+                            cause = e
+                        )
+                    }
                 }
             }
 
@@ -146,7 +212,6 @@ class FileDownloader(
             val calculatedDigestBytes = digest.digest()
             val calculatedHash = calculatedDigestBytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
-            // Strict Checksum Verification
             if (!targetChecksum.isNullOrBlank()) {
                 val matches = verifySha256(calculatedDigestBytes, targetChecksum)
                 if (!matches) {
@@ -173,14 +238,14 @@ class FileDownloader(
         } catch (e: IOException) {
             targetTempFile.delete()
             DownloadResult.Failure(
-                message = "Disk write or network I/O error: ${e.localizedMessage}",
-                stage = DownloadFailureStage.DISK_WRITE,
+                message = "Network or I/O failure: ${DiagnosticLogger.redact(e.localizedMessage)}",
+                stage = DownloadFailureStage.STREAMING,
                 cause = e
             )
         } catch (e: Exception) {
             targetTempFile.delete()
             DownloadResult.Failure(
-                message = "Download failed: ${e.localizedMessage}",
+                message = "Download failed: ${DiagnosticLogger.redact(e.localizedMessage)}",
                 stage = DownloadFailureStage.STREAMING,
                 cause = e
             )

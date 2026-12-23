@@ -24,11 +24,24 @@ object PrinterDriver {
             PrinterProtocol.ESC_POS -> setOf("application/vnd.fluxa.escpos")
             else -> printer.documentFormats
         }
-        return PrinterCapabilities(protocol = protocol, documentFormats = formats)
+        return printer.capabilities?.copy(protocol = protocol, documentFormats = formats)
+            ?: PrinterCapabilities(protocol = protocol, documentFormats = formats)
     }
 
     fun plan(printer: PrinterDeviceItem, capabilities: PrinterCapabilities, source: DocumentFormat, config: PrintConfig): DriverPlan {
         if (config.copies !in 1..99) throw PrintPipelineException("INVALID_COPIES", "DRIVER", "Copies must be between 1 and 99.")
+        capabilities.maxCopies?.let { max ->
+            if (config.copies > max) {
+                throw PrintPipelineException("PRINT_OPTION_UNSUPPORTED", "CAPABILITIES", "Requested ${config.copies} copies exceeds printer limit of $max.")
+            }
+        }
+        if (capabilities.isAcceptingJobs == false || capabilities.printerState == 5) {
+            throw PrintPipelineException(
+                "PRINTER_NOT_ACCEPTING_JOBS",
+                "CAPABILITIES",
+                "Printer is stopped or rejecting jobs (${capabilities.printerStateReasons.joinToString().ifBlank { "not accepting jobs" }})."
+            )
+        }
         if (capabilities.protocol == PrinterProtocol.PRINT_SERVICE) {
             return DriverPlan(
                 protocol = PrinterProtocol.PRINT_SERVICE,
@@ -46,6 +59,13 @@ object PrinterDriver {
         }
         if (capabilities.protocol != PrinterProtocol.IPP && config.duplex) throw PrintPipelineException(
             "PRINT_OPTION_UNSUPPORTED", "DRIVER", "This raw driver cannot control duplex. Disable duplex or use a compatible IPP or Android Print Service driver.")
+        if (config.duplex && capabilities.duplexSupported == false) throw PrintPipelineException(
+            "PRINT_OPTION_UNSUPPORTED", "CAPABILITIES", "Printer does not advertise duplex (two-sided) support; disable duplex and retry.")
+        if (config.color && capabilities.colorSupported == false) throw PrintPipelineException(
+            "PRINT_OPTION_UNSUPPORTED", "CAPABILITIES", "Printer is monochrome and does not support color output.")
+        if (!config.pageRange.isNullOrBlank() && !Regex("^\\d+(-\\d+)?(,\\d+(-\\d+)?)*$").matches(config.pageRange.trim())) {
+            throw PrintPipelineException("INVALID_PAGE_RANGE", "DRIVER", "Unsupported page range format '${config.pageRange}'.")
+        }
         if (capabilities.protocol == PrinterProtocol.ESC_POS) {
             if (config.color) throw PrintPipelineException("PRINT_OPTION_UNSUPPORTED", "DRIVER", "ESC/POS raster output is monochrome; disable color for this thermal printer.")
             if (printer.rasterWidthDots !in setOf(384, 576)) throw PrintPipelineException("INVALID_RASTER_WIDTH", "DRIVER", "Select a 384-dot or 576-dot thermal profile.")

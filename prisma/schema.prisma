@@ -353,14 +353,15 @@ model Connector {
   version            String?
   status             ConnectorStatus     @default(OFFLINE)
   lastSeenAt         DateTime            @default(now())
-  apiKeyId           String?             @unique
+  apiKeyId           String?
   createdAt          DateTime            @default(now())
-  updatedAt          DateTime                    @updatedAt
+  updatedAt          DateTime            @updatedAt
   organizationApiKey OrganizationApiKey? @relation(fields: [apiKeyId], references: [id])
-  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   printer            Printer[]
 
   @@index([organizationId, status])
+  @@index([organizationId, apiKeyId])
 }
 
 model CustomerActivity {
@@ -690,7 +691,7 @@ model OrganizationApiKey {
   lastUsedAt     DateTime?
   createdAt      DateTime     @default(now())
   expiresAt      DateTime?
-  Connector      Connector?
+  connectors     Connector[]
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId])
@@ -801,6 +802,7 @@ model PrintJob {
   @@index([customerUserId, createdAt])
   @@index([organizationId, status, completedAt])
   @@index([organizationId, status, createdAt])
+  @@index([organizationId, status, claimExpiresAt])
   @@index([otpCodeHash, status])
   @@index([printerId, status])
   @@index([priority, createdAt])

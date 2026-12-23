@@ -6,16 +6,26 @@ import { createHmac } from "node:crypto";
 import { createHash } from "node:crypto";
 
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "");
-const STORAGE_SECRET = process.env.AUTH_SECRET || "fluxa-storage-fallback-secret";
+
+export function getStorageSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const secret = env.AUTH_SECRET?.trim();
+  if (secret) return secret;
+  if (env.NODE_ENV === "production") {
+    throw new Error(
+      "CONFIGURATION_ERROR: AUTH_SECRET is required in production for storage file signatures."
+    );
+  }
+  return "fluxa-storage-dev-secret";
+}
 
 function createSignature(storageKey: string, expires: number): string {
-  return createHmac("sha256", STORAGE_SECRET)
+  return createHmac("sha256", getStorageSecret())
     .update(`${storageKey}:${expires}`)
     .digest("hex");
 }
 
 export function verifyStorageSignature(storageKey: string, expires: number, signature: string): boolean {
-  if (expires < Math.floor(Date.now() / 1000)) {
+  if (!Number.isFinite(expires) || expires < Math.floor(Date.now() / 1000)) {
     return false;
   }
   const expectedSignature = createSignature(storageKey, expires);
