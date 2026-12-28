@@ -88,7 +88,15 @@ export class JobJournal {
       } else {
         this.entries = {};
       }
-    } catch {
+    } catch (err: any) {
+      console.error('[JobJournal] Failed to load journal; preserving corrupt file backup:', err?.message || err);
+      try {
+        if (fs.existsSync(this.filePath)) {
+          fs.copyFileSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}.bak`);
+        }
+      } catch (bakErr: any) {
+        console.error('[JobJournal] Failed to back up corrupt journal:', bakErr?.message || bakErr);
+      }
       this.entries = {};
     }
   }

@@ -203,12 +203,21 @@ class ConnectorViewModel(
 
     fun enterDemoMode() {
         viewModelScope.launch {
-            repository.loadDemoWorkspace()
+            val result = repository.loadDemoWorkspace()
             _uiState.update {
-                it.copy(
-                    currentTab = NavigationTab.DASHBOARD,
-                    snackbarMessage = "Loaded Demo Print Workspace"
-                )
+                if (result.isSuccess) {
+                    it.copy(
+                        currentTab = NavigationTab.DASHBOARD,
+                        snackbarMessage = "Loaded Demo Print Workspace"
+                    )
+                } else {
+                    it.copy(
+                        pairingErrorMessage = result.exceptionOrNull()?.message
+                            ?: "Demo mode is disabled.",
+                        snackbarMessage = result.exceptionOrNull()?.message
+                            ?: "Demo mode is disabled."
+                    )
+                }
             }
         }
     }

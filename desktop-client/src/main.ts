@@ -329,7 +329,11 @@ async function registerSingleSystemPrinter(
     return null;
   }
 
-  const result = (await response.json().catch(() => ({}))) as any;
+  const result = (await response.json().catch((err: any) => {
+    addLog(`Register response JSON parse failed for ${p.name}: ${err?.message || err}`, 'warn', 'Provisioning', 'Warning');
+    return null;
+  })) as any;
+  if (!result) return null;
   const supportedSizes =
     process.platform === 'win32' ? await queryPrinterSupportedPaperSizes(p.name) : [];
   const enriched: SystemPrinterInfo = {
@@ -664,8 +668,23 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
 
   let leaseRenewalTimer: NodeJS.Timeout | null = null;
   const startLeaseRenewal = () => {
-    leaseRenewalTimer = setInterval(() => {
-      void claimJobOnCloud(job.id, targetPrinter.id).catch(() => undefined);
+    leaseRenewalTimer = setInterval(async () => {
+      try {
+        const res = await claimJobOnCloud(job.id, targetPrinter.id);
+        if (!res.ok) {
+          addLog(
+            `Lease renewal failed for job ${job.id} (${res.status ?? 'network'}): ${res.error || 'unknown'}`,
+            res.status === 409 ? 'error' : 'warn',
+            'Lease',
+            res.status === 409 ? 'Lost' : 'Warning'
+          );
+          if (res.status === 409 || res.status === 404) {
+            stopLeaseRenewal();
+          }
+        }
+      } catch (err: any) {
+        addLog(`Lease renewal exception for job ${job.id}: ${err?.message || err}`, 'warn', 'Lease', 'Warning');
+      }
     }, 3 * 60 * 1000);
   };
   const stopLeaseRenewal = () => {
@@ -816,6 +835,7 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
       if (alreadyQueued) {
         addLog(`Job ${job.id} already queued in Windows Spooler (#${alreadyQueued.id}); aborting duplicate submission.`, 'warn', 'PrintSpooler', 'Warning');
         journal.upsert(job.id, { phase: 'PRINTING', spoolerJobId: String(alreadyQueued.id) });
+        await cleanupJobTempDir(tempRoot, job.id);
         return;
       }
     }
@@ -1105,7 +1125,7 @@ async function submitLocalJob(rawJob: any) {
 function startBackgroundSync(win: BrowserWindow) {
   if (syncInterval) clearInterval(syncInterval);
 
-  syncInterval = setInterval(async () => {
+  const runSyncTick = async () => {
     if (isSyncInFlight) return;
     const token = getStoreValue('workspaceToken');
     const backendUrl = getStoreValue('backendUrl');
@@ -1220,6 +1240,11 @@ function startBackgroundSync(win: BrowserWindow) {
       isSyncInFlight = false;
       syncRendererState();
     }
+  };
+
+  void runSyncTick();
+  syncInterval = setInterval(() => {
+    void runSyncTick();
   }, 10_000);
 }
 

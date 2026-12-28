@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/database/client";
+import { getCurrentSession } from "@/services/auth/session";
 import { logger } from "@/services/audit/logger";
 import { uploadPrintJobFileToStorage } from "@/services/storage/supabase-storage";
 
@@ -37,12 +39,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const session = await getCurrentSession().catch(() => null);
     logger.info("UPLOAD_STARTED", {
       fileName: file.name,
       fileSize: file.size,
       mimeType: file.type,
       jobId,
-      userId: "guest",
+      userId: session?.user?.id || "guest",
     });
 
     const mimeType = file.type || "application/octet-stream";
@@ -60,12 +63,20 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Binary signature does not match the declared file type." }, { status: 400 });
     }
 
-    // Validate organizationId
-    if (!organizationId) {
+    // Validate organizationId exists and is active
+    if (!organizationId || !organizationId.trim()) {
       return NextResponse.json({ error: "Missing organizationId" }, { status: 400 });
     }
 
-    const orgIdToUse = organizationId;
+    const activeOrg = await prisma.organization.findFirst({
+      where: { id: organizationId.trim(), status: "ACTIVE", deletedAt: null },
+      select: { id: true },
+    });
+    if (!activeOrg) {
+      return NextResponse.json({ error: "Selected print shop is invalid or inactive." }, { status: 404 });
+    }
+
+    const orgIdToUse = activeOrg.id;
 
     const uploadResult = await uploadPrintJobFileToStorage({
       organizationId: orgIdToUse,

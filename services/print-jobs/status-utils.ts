@@ -16,6 +16,7 @@ export const ACTIVE_PRINT_JOB_STATUSES = [
   "PROCESSING",
   "PRINT_SUBMITTED",
   "PRINTING",
+  "STUCK",
   "READY",
 ] as const satisfies readonly PrintJobStatus[];
 

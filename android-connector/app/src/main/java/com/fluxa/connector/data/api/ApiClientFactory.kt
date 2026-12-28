@@ -28,9 +28,13 @@ object ApiClientFactory {
         }
     }
 
-    fun createOkHttpClient(tokenProvider: () -> String?, terminalIdProvider: () -> String? = { null }): OkHttpClient {
+    fun createOkHttpClient(
+        tokenProvider: () -> String?,
+        terminalIdProvider: () -> String? = { null },
+        allowedOriginProvider: () -> String? = { null }
+    ): OkHttpClient {
         return OkHttpClient.Builder()
-            .addInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider))
+            .addInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider, allowedOriginProvider))
             .addInterceptor(createRedactedLoggingInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
@@ -45,7 +49,7 @@ object ApiClientFactory {
         terminalIdProvider: () -> String? = { null }
     ): FluxaConnectorApi {
         val cleanBaseUrl = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
-        val okHttpClient = createOkHttpClient(tokenProvider, terminalIdProvider)
+        val okHttpClient = createOkHttpClient(tokenProvider, terminalIdProvider) { cleanBaseUrl }
 
         val retrofit = Retrofit.Builder()
             .baseUrl(cleanBaseUrl)
@@ -58,16 +62,17 @@ object ApiClientFactory {
 
     fun createDownloader(
         tokenProvider: () -> String?,
-        terminalIdProvider: () -> String? = { null }
+        terminalIdProvider: () -> String? = { null },
+        allowedOriginProvider: () -> String? = { null }
     ): FileDownloader {
         val okHttpClient = OkHttpClient.Builder()
-            .addInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider))
+            .addNetworkInterceptor(AuthInterceptor(tokenProvider, terminalIdProvider, allowedOriginProvider))
             .addInterceptor(createRedactedLoggingInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
-        return FileDownloader(okHttpClient)
+        return FileDownloader(okHttpClient, allowedOriginProvider)
     }
 }

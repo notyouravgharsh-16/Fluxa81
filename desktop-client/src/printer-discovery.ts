@@ -178,7 +178,8 @@ export function parseWindowsPrintersJson(rawJson: string): SystemPrinterInfo[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
-  } catch {
+  } catch (err: any) {
+    console.warn('[printer-discovery] Failed to parse PowerShell printer JSON:', err?.message || err);
     return [];
   }
 
@@ -225,6 +226,8 @@ $printers = Get-Printer | ForEach-Object {
   $p = $_
   $cfg = $null
   try { $cfg = Get-PrintConfiguration -PrinterName $p.Name -ErrorAction SilentlyContinue } catch {}
+  $cim = $null
+  try { $cim = Get-CimInstance -ClassName Win32_Printer -Filter ("Name='" + ($p.Name -replace "'", "''") + "'") -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
   [PSCustomObject]@{
     Name = $p.Name
     DriverName = $p.DriverName
@@ -232,10 +235,10 @@ $printers = Get-Printer | ForEach-Object {
     PrinterStatus = [int]$p.PrinterStatus
     Shared = [bool]$p.Shared
     Type = [string]$p.Type
-    Default = [bool](Get-CimInstance -ClassName Win32_Printer -Filter ("Name='" + ($p.Name -replace "'", "''") + "'") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Default)
+    Default = [bool](if ($cim) { $cim.Default } else { $false })
     Comment = $p.Comment
     Location = $p.Location
-    WorkOffline = [bool](Get-CimInstance -ClassName Win32_Printer -Filter ("Name='" + ($p.Name -replace "'", "''") + "'") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty WorkOffline)
+    WorkOffline = [bool](if ($cim) { $cim.WorkOffline } else { $false })
     Color = if ($cfg -and $null -ne $cfg.Color) { [bool]$cfg.Color } else { $null }
     DuplexingMode = if ($cfg -and $cfg.DuplexingMode) { [string]$cfg.DuplexingMode } else { $null }
     PaperSize = if ($cfg -and $cfg.PaperSize) { [string]$cfg.PaperSize } else { $null }

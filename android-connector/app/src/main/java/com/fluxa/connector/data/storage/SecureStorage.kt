@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.fluxa.connector.util.DiagnosticLogger
 import java.util.UUID
 
 class SecureStorage(context: Context) {
@@ -24,7 +25,12 @@ class SecureStorage(context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
         } catch (e: Exception) {
-            // Fallback for tests / environments where MasterKey provider is unavailable
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.ERROR,
+                component = "SecureStorage",
+                event = "ENCRYPTED_PREFS_UNAVAILABLE",
+                details = "Falling back to private unencrypted SharedPreferences: ${e.javaClass.simpleName}: ${e.message}"
+            )
             context.getSharedPreferences(PREFS_FALLBACK_FILENAME, Context.MODE_PRIVATE)
         }
     }

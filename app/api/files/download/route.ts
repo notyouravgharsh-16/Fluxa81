@@ -79,28 +79,49 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // 3. Retrieve from GridFS
+    // 3. Verify GridFS record BEFORE committing HTTP 200 headers.
     const bucket = await getGridFSBucket();
     let gridFsId: ObjectId;
-    
+
     try {
       gridFsId = new ObjectId(file.storageKey);
-    } catch (e) {
+    } catch {
       return NextResponse.json({ error: "Invalid storage key format" }, { status: 500 });
     }
 
+    const storedDoc = await bucket.find({ _id: gridFsId }).next();
+    if (!storedDoc) {
+      return NextResponse.json(
+        { error: "BINARY_MISSING", code: "BINARY_MISSING" },
+        { status: 410 }
+      );
+    }
+
     const downloadStream = bucket.openDownloadStream(gridFsId);
+    downloadStream.on("error", (streamErr) => {
+      console.error("GridFS download stream error:", {
+        fileId: file.id,
+        storageKey: file.storageKey,
+        error: streamErr?.message || String(streamErr),
+      });
+    });
 
     // Convert the GridFS Node stream to the web stream required by Next.js.
     const webStream = Readable.toWeb(downloadStream) as ReadableStream<Uint8Array>;
 
+    const safeFileName = (file.fileName || "document")
+      .replace(/[\r\n"]/g, "_")
+      .replace(/[^\x20-\x7E]/g, "_");
+    const encodedFileName = encodeURIComponent(file.fileName || "document");
+    const contentLength = storedDoc.length ?? file.fileSize;
+
     return new NextResponse(webStream, {
       headers: {
         "Content-Type": file.mimeType || "application/octet-stream",
-        "Content-Length": file.fileSize.toString(),
+        "Content-Length": String(contentLength),
         "X-Content-SHA256": file.checksumSha256,
         "X-Print-Job-File-Id": file.id,
-        "Content-Disposition": `inline; filename="${file.fileName}"`,
+        "Content-Disposition": `inline; filename="${safeFileName}"; filename*=UTF-8''${encodedFileName}`,
         "Cache-Control": "private, max-age=3600",
       },
     });

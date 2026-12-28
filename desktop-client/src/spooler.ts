@@ -77,11 +77,12 @@ export function classifySpoolerJobStatus(rawStatus: string | undefined | null): 
   if (s.includes('jam')) return 'PAPER_JAM';
   if (s.includes('userintervention') || s.includes('user intervention') || s.includes('blocked')) return 'USER_INTERVENTION';
   if (s.includes('offline')) return 'OFFLINE';
-  if (s.includes('deleting') || s.includes('deleted')) return 'DELETED';
   if (s.includes('cancel')) return 'CANCELLED';
   if (s.includes('error')) return 'ERROR';
   if (s.includes('paused') || s.includes('pause')) return 'PAUSED';
+  // Check completed/printed BEFORE deleting so compound flags like "Printed, Deleting" classify accurately.
   if (s.includes('complete') || s.includes('printed') || s.includes('retained')) return 'PRINTED';
+  if (s.includes('deleting') || s.includes('deleted')) return 'DELETED';
   if (s.includes('spooling')) return 'SPOOLING';
   if (s.includes('printing') || s.includes('sent')) return 'PRINTING';
   return 'UNKNOWN';
@@ -111,14 +112,18 @@ export function matchesSpoolerDocumentName(documentName: string, token: string):
 }
 
 export function parseWindowsPrintJobsJson(rawJson: string): SpoolerJob[] {
-  const trimmed = rawJson.trim();
-  if (!trimmed) return [];
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
-  } catch {
+    return parseWindowsPrintJobsJsonStrict(rawJson);
+  } catch (err: any) {
+    console.warn('[spooler] Failed to parse print job JSON:', err?.message || err);
     return [];
   }
+}
+
+export function parseWindowsPrintJobsJsonStrict(rawJson: string): SpoolerJob[] {
+  const trimmed = rawJson.trim();
+  if (!trimmed) return [];
+  const parsed = JSON.parse(trimmed);
   const items = Array.isArray(parsed) ? parsed : [parsed];
   return items
     .filter((j: any) => j && typeof j.Id === 'number')
@@ -198,7 +203,15 @@ if ($null -eq $jobs) {
         resolve({ ok: false, jobs: [], error: stderr.trim() || `PowerShell exit code ${code}` });
         return;
       }
-      resolve({ ok: true, jobs: parseWindowsPrintJobsJson(stdout) });
+      try {
+        resolve({ ok: true, jobs: parseWindowsPrintJobsJsonStrict(stdout) });
+      } catch (parseErr: any) {
+        resolve({
+          ok: false,
+          jobs: [],
+          error: `SPOOLER_JSON_PARSE_ERROR: ${parseErr?.message || String(parseErr)}`,
+        });
+      }
     });
   });
 }

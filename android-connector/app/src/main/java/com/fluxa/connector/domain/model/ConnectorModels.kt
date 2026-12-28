@@ -118,6 +118,8 @@ data class PrintJobItem(
     val updatedAtTimestamp: Long = System.currentTimeMillis(),
     val files: List<PrintJobFileItem> = emptyList(),
     val targetPrinterId: String? = null,
+    val targetMacAddress: String? = null,
+    val targetIpAddress: String? = null,
     val printAttemptId: String? = null,
     val spoolerJobId: String? = null,
     val isPhysicalOutcomeUncertain: Boolean = false,

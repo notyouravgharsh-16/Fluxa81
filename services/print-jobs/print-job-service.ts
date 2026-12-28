@@ -13,7 +13,11 @@ import { createNotification } from "@/services/notifications/notification-servic
 import { logger } from "@/services/audit/logger";
 import { createOcrJob, processOcrJob } from "@/services/ocr/ocr-service";
 import { completedAtForStatus } from "@/services/print-jobs/status-utils";
-import { verifyFileOwnership, checkFileExists } from "@/services/storage/supabase-storage";
+import {
+  verifyFileOwnership,
+  checkFileExists,
+  getStoredFileMetadata,
+} from "@/services/storage/supabase-storage";
 
 import { getPrintJobLifecycle } from "@/services/print-jobs/lifecycle";
 export { getPrintJobLifecycle };
@@ -93,15 +97,24 @@ export async function getCustomerPrintJob(jobId: string) {
     const { session, organization } = await requireCustomerContext();
     orgId = organization.id;
     userId = session.userId;
-  } catch (err) {
-    // Unauthenticated or anonymous view
+  } catch (err: any) {
+    const isRedirect =
+      err?.message === "NEXT_REDIRECT" ||
+      (typeof err?.digest === "string" && err.digest.startsWith("NEXT_REDIRECT"));
+    if (!isRedirect) {
+      throw err;
+    }
   }
 
   return prisma.printJob.findFirst({
     where: {
       id: jobId,
-      ...(orgId ? { organizationId: orgId } : {}),
-      ...(userId ? { OR: [{ customerUserId: userId }, { customerUserId: null }] } : {}),
+      ...(orgId
+        ? { organizationId: orgId }
+        : {}),
+      ...(userId
+        ? { OR: [{ customerUserId: userId }, { customerUserId: null }] }
+        : { customerUserId: null }),
     },
     include: {
       files: true,
@@ -133,8 +146,11 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
     session = context.session;
     actorUserId = session.userId;
   } catch (err: any) {
-    if (err?.message === "NEXT_REDIRECT" || err?.digest?.startsWith("NEXT_REDIRECT")) {
-      // Allow unauthenticated/guest submission if session isn't required
+    const isRedirect =
+      err?.message === "NEXT_REDIRECT" ||
+      (typeof err?.digest === "string" && err.digest.startsWith("NEXT_REDIRECT"));
+    if (!isRedirect) {
+      throw err;
     }
   }
 
@@ -165,26 +181,57 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
   const otpExpiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
   if (!input.files?.length) throw new Error("BINARY_MISSING: a print job requires at least one uploaded binary.");
-  // A printable job is never metadata-only: every submitted reference must resolve now.
-  if (input.files) {
-    for (const f of input.files) {
-      if (!f.storageKey || !f.checksumSha256) {
-        throw new Error("BINARY_MISSING: upload the actual file before creating the print job.");
-      }
-      const [isOwner, exists] = await Promise.all([
-        verifyFileOwnership(f.storageKey, organizationId),
-        checkFileExists(f.storageKey),
-      ]);
-      if (!isOwner || !exists) {
-          logger.error("FILE_OWNERSHIP_MISMATCH", {
-            expectedOrg: organizationId,
-            actualKey: f.storageKey,
-          });
-          throw new Error("One or more files belong to a different organization or are invalid.");
-      }
+  // A printable job is never metadata-only: every submitted reference must resolve and match stored bytes.
+  const verifiedFiles: Array<{
+    fileName: string;
+    fileSize: number;
+    mimeType: string;
+    storageKey: string;
+    checksumSha256: string;
+    previewUrl: string | null;
+  }> = [];
+
+  for (const f of input.files) {
+    if (!f.storageKey || !f.checksumSha256) {
+      throw new Error("BINARY_MISSING: upload the actual file before creating the print job.");
     }
+    const normalizedKey = normalizePrintJobStorageKey(f.storageKey);
+    if (!normalizedKey) {
+      throw new Error("BINARY_MISSING: invalid storage key for uploaded file.");
+    }
+    const [isOwner, exists, storedMeta] = await Promise.all([
+      verifyFileOwnership(normalizedKey, organizationId),
+      checkFileExists(normalizedKey),
+      getStoredFileMetadata(normalizedKey, organizationId),
+    ]);
+    if (!isOwner || !exists || !storedMeta) {
+      logger.error("FILE_OWNERSHIP_MISMATCH", {
+        expectedOrg: organizationId,
+        actualKey: normalizedKey,
+      });
+      throw new Error("One or more files belong to a different organization or are invalid.");
+    }
+    if (
+      storedMeta.checksumSha256 &&
+      storedMeta.checksumSha256.toLowerCase() !== f.checksumSha256.toLowerCase()
+    ) {
+      logger.error("FILE_CHECKSUM_MISMATCH", {
+        expectedOrg: organizationId,
+        actualKey: normalizedKey,
+      });
+      throw new Error("BINARY_CORRUPTED: uploaded file checksum does not match stored binary.");
+    }
+    verifiedFiles.push({
+      fileName: f.fileName,
+      fileSize: storedMeta.length,
+      mimeType: f.mimeType,
+      storageKey: normalizedKey,
+      checksumSha256: storedMeta.checksumSha256 || f.checksumSha256,
+      previewUrl: f.previewUrl || null,
+    });
   }
 
+  const now = new Date();
   const job = await prisma.printJob.create({
     data: {
       id: input.id,
@@ -196,10 +243,12 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
       color: input.color,
       duplex: input.duplex,
       pageCount: input.pageCount ?? (input.files ? input.files.reduce((a, f) => a + (f.pageCount || 1), 0) : 1),
-      estimatedCost: input.estimatedCost != null && Number(input.estimatedCost) > 0 ? input.estimatedCost : calculatedCost,
+      // Always compute cost server-side rather than trusting client-supplied totals.
+      estimatedCost: calculatedCost,
       otpCode: code,
       otpCodeHash: codeHash,
-      otpGeneratedAt: new Date(),
+      otpGeneratedAt: now,
+      queuedAt: now,
       metadata: {
         uploadConfiguration: {
           paperSize: input.paperSize,
@@ -211,13 +260,13 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
         },
       },
       events: {
-        create: { 
-          actorUserId: actorUserId, 
-          toStatus: "PROCESSING", 
-          note: "Print job created and processing started." 
+        create: {
+          actorUserId: actorUserId,
+          toStatus: "QUEUED",
+          note: "Print job created and queued for processing.",
         },
       },
-      status: "PROCESSING",
+      status: "QUEUED",
       activities: actorUserId ? {
         create: {
           id: crypto.randomUUID(),
@@ -235,19 +284,19 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
           expiresAt: otpExpiresAt,
         },
       },
-      files: input.files ? {
-        create: input.files.map(f => ({
+      files: {
+        create: verifiedFiles.map((f) => ({
           fileName: f.fileName,
           fileSize: f.fileSize,
           mimeType: f.mimeType,
-          storageKey: normalizePrintJobStorageKey(f.storageKey),
+          storageKey: f.storageKey,
           checksumSha256: f.checksumSha256,
-          storageVerifiedAt: new Date(),
-          previewUrl: f.previewUrl || null,
+          storageVerifiedAt: now,
+          previewUrl: f.previewUrl,
           status: "UPLOADED",
-          progress: 100
-        }))
-      } : undefined,
+          progress: 100,
+        })),
+      },
     },
   });
   
@@ -305,10 +354,10 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
     where: { printJobId: job.id }
   });
 
-  if (dbFiles.length > 0) {
+  if (dbFiles.length > 0 && actorUserId) {
     for (const file of dbFiles) {
       try {
-        const ocrJob = await createOcrJob(organizationId!, actorUserId || "system", {
+        const ocrJob = await createOcrJob(organizationId!, actorUserId, {
           printJobFileId: file.id,
           priority: "HIGH",
           timeoutMs: 60000,
@@ -323,7 +372,7 @@ export async function createCustomerPrintJob(input: CreatePrintJobInput) {
         });
         
         // Non-blocking trigger of the OCR process
-        processOcrJob(organizationId!, actorUserId || "system", { ocrJobId: ocrJob.id })
+        processOcrJob(organizationId!, actorUserId, { ocrJobId: ocrJob.id })
           .catch(err => logger.error("AUTO_OCR_TRIGGER_FAILED", { jobId: job.id, fileId: file.id, error: err.message }));
       } catch (err) {
         logger.error("OCR_CREATION_FAILED", { jobId: job.id, fileId: file.id, error: (err as any).message });

@@ -19,6 +19,7 @@ import {
   monitorPrintJob,
   parsePowerShellDate,
   parseWindowsPrintJobsJson,
+  parseWindowsPrintJobsJsonStrict,
   type PrintStatusResult,
   type SpoolerQueryResult,
 } from '../src/spooler';
@@ -38,6 +39,8 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
     assert.equal(classifySpoolerJobStatus('Spooling'), 'SPOOLING');
     assert.equal(classifySpoolerJobStatus('Printing'), 'PRINTING');
     assert.equal(classifySpoolerJobStatus('Printed, Retained'), 'PRINTED');
+    assert.equal(classifySpoolerJobStatus('Printed, Deleting'), 'PRINTED');
+    assert.throws(() => parseWindowsPrintJobsJsonStrict('{malformed json'));
     assert.equal(classifySpoolerJobStatus('Paused'), 'PAUSED');
     assert.equal(classifySpoolerJobStatus('PaperOut'), 'PAPER_OUT');
     assert.equal(classifySpoolerJobStatus('Paper Jam'), 'PAPER_JAM');
@@ -181,6 +184,10 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
     assert.equal(
       resolveAsarUnpackedPath('C:\\Program Files\\FLUXA\\resources\\app.asar\\node_modules\\pdf-to-printer\\dist\\SumatraPDF.exe'),
       'C:\\Program Files\\FLUXA\\resources\\app.asar.unpacked\\node_modules\\pdf-to-printer\\dist\\SumatraPDF.exe'
+    );
+    assert.equal(
+      resolveAsarUnpackedPath('C:\\Program Files\\FLUXA\\resources\\app.asar'),
+      'C:\\Program Files\\FLUXA\\resources\\app.asar.unpacked'
     );
 
     const args = buildSumatraPrintArgs({

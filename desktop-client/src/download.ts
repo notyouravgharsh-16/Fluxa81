@@ -173,10 +173,22 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
     });
 
     const headers: Record<string, string> = {};
-    if (apiKey) headers['x-api-key'] = apiKey;
-    if (connectorId) {
-      headers['x-connector-id'] = connectorId;
-      headers['x-terminal-id'] = connectorId;
+    let sameOriginAsBackend = true;
+    if (backendUrl) {
+      try {
+        const targetOrigin = new URL(downloadUrl).origin;
+        const backendOrigin = new URL(backendUrl).origin;
+        sameOriginAsBackend = targetOrigin === backendOrigin;
+      } catch {
+        sameOriginAsBackend = false;
+      }
+    }
+    if (sameOriginAsBackend) {
+      if (apiKey) headers['x-api-key'] = apiKey;
+      if (connectorId) {
+        headers['x-connector-id'] = connectorId;
+        headers['x-terminal-id'] = connectorId;
+      }
     }
 
     const response = await fetchImpl(downloadUrl, { headers, signal: controller.signal });
@@ -188,6 +200,14 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
 
     if (!response.ok) {
       return { success: false, error: `DOCUMENT_DOWNLOAD_HTTP_${httpStatus}`, httpStatus, contentType };
+    }
+
+    if (
+      responseMime === 'text/plain' ||
+      responseMime === 'application/xml' ||
+      responseMime === 'text/xml'
+    ) {
+      return { success: false, error: `DOCUMENT_DOWNLOAD_INVALID_CONTENT_TYPE`, httpStatus, contentType };
     }
 
     if (responseMime.includes('text/html') || responseMime.includes('application/json')) {

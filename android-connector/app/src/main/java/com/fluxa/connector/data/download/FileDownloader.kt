@@ -4,6 +4,7 @@ import com.fluxa.connector.util.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -41,8 +42,19 @@ enum class DownloadFailureStage {
 }
 
 class FileDownloader(
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val allowedOriginProvider: () -> String? = { null }
 ) {
+
+    private fun isSameOriginAsBackend(url: String): Boolean {
+        val allowedRaw = allowedOriginProvider()?.trim().orEmpty()
+        if (allowedRaw.isEmpty()) return true
+        val allowed = allowedRaw.toHttpUrlOrNull() ?: return false
+        val target = url.toHttpUrlOrNull() ?: return false
+        return allowed.scheme.equals(target.scheme, ignoreCase = true) &&
+            allowed.host.equals(target.host, ignoreCase = true) &&
+            allowed.port == target.port
+    }
 
     suspend fun download(
         downloadUrl: String,
@@ -61,12 +73,14 @@ class FileDownloader(
                 .header("Accept-Encoding", "identity")
                 .get()
 
-            if (!token.isNullOrBlank()) {
-                requestBuilder.header("x-api-key", token)
-            }
-            if (!terminalId.isNullOrBlank()) {
-                requestBuilder.header("x-terminal-id", terminalId)
-                requestBuilder.header("x-connector-id", terminalId)
+            if (isSameOriginAsBackend(downloadUrl)) {
+                if (!token.isNullOrBlank()) {
+                    requestBuilder.header("x-api-key", token)
+                }
+                if (!terminalId.isNullOrBlank()) {
+                    requestBuilder.header("x-terminal-id", terminalId)
+                    requestBuilder.header("x-connector-id", terminalId)
+                }
             }
 
             val request = requestBuilder.build()
@@ -93,7 +107,15 @@ class FileDownloader(
             }
 
             val contentType = response.header("Content-Type")?.lowercase()
-            if (contentType != null && (contentType.contains("text/html") || contentType.contains("application/json"))) {
+            if (
+                contentType != null && (
+                    contentType.contains("text/html") ||
+                    contentType.contains("application/json") ||
+                    contentType.contains("text/plain") ||
+                    contentType.contains("application/xml") ||
+                    contentType.contains("text/xml")
+                )
+            ) {
                 val errorSnippet = try { response.body?.string()?.take(300) } catch (_: Exception) { "" }
                 targetTempFile.delete()
                 return@withContext DownloadResult.Failure(

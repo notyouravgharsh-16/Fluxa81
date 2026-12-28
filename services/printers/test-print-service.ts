@@ -172,7 +172,6 @@ export function createTestPrintService(overrides: Partial<TestPrintServiceDeps> 
             customerUserId: actorUserId,
             title: `FLUXA Diagnostic Test Page - ${printer.name}`,
             status: targetStatus,
-            fileType: "PDF",
             pageCount: 1,
             color: printer.isColor,
             duplex: false,
