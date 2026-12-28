@@ -210,15 +210,15 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     init {
-        if (context != null) {
+        context?.let { ctx ->
             val filter = IntentFilter().apply {
-                addAction(usbPermissionAction(context))
+                addAction(usbPermissionAction(ctx))
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
             runCatching {
                 ContextCompat.registerReceiver(
-                    context,
+                    ctx,
                     usbEventReceiver,
                     filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
@@ -228,8 +228,8 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     fun unregisterReceivers() {
-        if (context != null) {
-            runCatching { context.unregisterReceiver(usbEventReceiver) }
+        context?.let { ctx ->
+            runCatching { ctx.unregisterReceiver(usbEventReceiver) }
         }
         discoveryScope.cancel()
     }
