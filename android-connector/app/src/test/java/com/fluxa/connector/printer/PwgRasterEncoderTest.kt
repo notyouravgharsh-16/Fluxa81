@@ -69,7 +69,7 @@ class PwgRasterEncoderTest {
         assertEquals("RaS2", String(bytes, 0, 4, Charsets.US_ASCII))
         assertTrue(bytes.size > 4 + PwgRasterEncoder.HEADER_SIZE_BYTES)
 
-        val hdr = ByteBuffer.wrap(bytes, 4, PwgRasterEncoder.HEADER_SIZE_BYTES).order(ByteOrder.BIG_ENDIAN)
+        val hdr = ByteBuffer.wrap(bytes, 4, PwgRasterEncoder.HEADER_SIZE_BYTES).slice().order(ByteOrder.BIG_ENDIAN)
         assertEquals(200, hdr.getInt(276)) // HWResolution X
         assertEquals(200, hdr.getInt(280)) // HWResolution Y
         assertEquals(4, hdr.getInt(372))   // cupsWidth
