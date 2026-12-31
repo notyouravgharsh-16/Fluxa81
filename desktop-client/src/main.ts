@@ -642,24 +642,44 @@ async function claimJobOnCloud(
   const connectorId = getStoreValue('connectorId');
   if (!token || !connectorId) return { ok: false, error: 'Connector not paired.' };
 
-  const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/claim`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': token,
-      'x-connector-id': connectorId,
-    },
-    body: JSON.stringify({
-      connectorId,
-      ...(printerId ? { printerId } : {}),
-    }),
-  });
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'x-connector-id': connectorId,
+      },
+      body: JSON.stringify({
+        connectorId,
+        ...(printerId ? { printerId } : {}),
+      }),
+    });
 
-  const body = (await response.json().catch(() => ({}))) as any;
-  if (!response.ok) {
-    return { ok: false, status: response.status, error: body.error || response.statusText };
+    const body = (await response.json().catch(() => ({}))) as any;
+    if (response.ok) {
+      return { ok: true, status: response.status, job: body.job };
+    }
+
+    const errText = String(body.error || response.statusText || '');
+    const isTransientTxTimeout =
+      response.status >= 500 ||
+      /transaction already closed|expired transaction|timed? out/i.test(errText);
+    if (isTransientTxTimeout && attempt < maxAttempts) {
+      addLog(
+        `Claim attempt ${attempt}/${maxAttempts} hit transient backend error for job ${jobId} (HTTP ${response.status}); retrying in ${attempt * 1000}ms...`,
+        'warn',
+        'Cloud',
+        'Retrying'
+      );
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+      continue;
+    }
+
+    return { ok: false, status: response.status, error: errText };
   }
-  return { ok: true, status: response.status, job: body.job };
+  return { ok: false, error: 'CLAIM_RETRY_EXHAUSTED' };
 }
 
 async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<void> {
