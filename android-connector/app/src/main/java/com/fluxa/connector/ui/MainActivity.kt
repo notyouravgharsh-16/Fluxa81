@@ -44,6 +44,9 @@ class MainActivity : ComponentActivity() {
                 missing.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
             }
         } else {
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                missing.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
             if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 missing.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
             }
