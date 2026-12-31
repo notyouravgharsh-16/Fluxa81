@@ -4,6 +4,7 @@ import {
   claimPrintJob,
   resolveConnectorForApiRequest,
 } from "@/services/connector/connector-service";
+import { resolveRequestOrigin } from "@/services/storage/supabase-storage";
 
 export async function POST(
   req: NextRequest,
@@ -43,7 +44,7 @@ export async function POST(
       connector.id,
       jobId,
       printerId,
-      { baseUrl: req.nextUrl.origin }
+      { baseUrl: resolveRequestOrigin(req) }
     );
     return NextResponse.json({ success: true, job });
   } catch (error: any) {

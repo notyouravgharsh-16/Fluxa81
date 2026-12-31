@@ -4,6 +4,7 @@ import {
   processCompositeHeartbeat, 
   getPendingJobsForOrganization 
 } from "@/services/connector/connector-service";
+import { resolveRequestOrigin } from "@/services/storage/supabase-storage";
 
 export async function POST(req: NextRequest) {
   try {
@@ -22,7 +23,7 @@ export async function POST(req: NextRequest) {
     const effectiveConnectorId =
       (typeof body.connectorId === "string" && body.connectorId.trim()) ||
       headerConnectorId;
-    const baseUrl = req.nextUrl.origin;
+    const baseUrl = resolveRequestOrigin(req);
 
     // Determine if it's a legacy single-printer heartbeat or a composite one
     if (effectiveConnectorId) {

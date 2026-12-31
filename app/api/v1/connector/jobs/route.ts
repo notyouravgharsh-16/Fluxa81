@@ -5,6 +5,7 @@ import {
   resolveConnectorForApiRequest,
 } from "@/services/connector/connector-service";
 import { logger } from "@/services/audit/logger";
+import { resolveRequestOrigin } from "@/services/storage/supabase-storage";
 
 export async function GET(req: NextRequest) {
   try {
@@ -44,7 +45,7 @@ export async function GET(req: NextRequest) {
     const jobs = await getPendingJobsForOrganization(
       auth.organization.id,
       verifiedConnectorId,
-      { baseUrl: req.nextUrl.origin }
+      { baseUrl: resolveRequestOrigin(req) }
     );
     return NextResponse.json({ success: true, jobs });
   } catch (error: any) {

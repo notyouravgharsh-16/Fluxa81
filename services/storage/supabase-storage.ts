@@ -5,11 +5,48 @@ import { Readable } from "node:stream";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 function resolveAppBaseUrl(overrideBaseUrl?: string): string {
+  const configuredPublic = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
+    : "";
+  const vercelPreview = process.env.VERCEL_URL?.trim()
+    ? `https://${process.env.VERCEL_URL.trim()}`
+    : "";
   const candidate =
     overrideBaseUrl?.trim() ||
-    process.env.NEXT_PUBLIC_APP_URL?.trim() ||
-    (process.env.VERCEL_URL?.trim() ? `https://${process.env.VERCEL_URL.trim()}` : "");
+    configuredPublic ||
+    vercelProd ||
+    vercelPreview;
   return candidate.replace(/\/+$/, "");
+}
+
+/**
+ * Resolves the public-facing origin for signed download URLs so Vercel deployment-protection
+ * preview hosts (`<project>-<hash>-<team>.vercel.app`) are never emitted to connectors.
+ */
+export function resolveRequestOrigin(req: {
+  headers: { get(name: string): string | null };
+  nextUrl: { origin: string };
+}): string {
+  const configuredPublic = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (configuredPublic) return configuredPublic.replace(/\/+$/, "");
+
+  const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  const forwardedHost = req.headers.get("x-forwarded-host")?.split(",", 1)[0]?.trim();
+  const hostHeader = req.headers.get("host")?.split(",", 1)[0]?.trim();
+  const rawHost = forwardedHost || hostHeader;
+  const proto = req.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim() || "https";
+
+  if (rawHost && !rawHost.includes(".vercel.app")) {
+    return `${proto}://${rawHost}`.replace(/\/+$/, "");
+  }
+  if (vercelProd) {
+    return `https://${vercelProd}`.replace(/\/+$/, "");
+  }
+  if (rawHost) {
+    return `${proto}://${rawHost}`.replace(/\/+$/, "");
+  }
+  return req.nextUrl.origin.replace(/\/+$/, "");
 }
 
 export function getStorageSecret(env: NodeJS.ProcessEnv = process.env): string {

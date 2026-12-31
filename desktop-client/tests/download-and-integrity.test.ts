@@ -189,6 +189,34 @@ describe('Secure GridFS/backend downloader & binary signature validation', () =>
     assert.equal(seenRequests[1].headers['x-terminal-id'], undefined);
   });
 
+  it('rewrites Vercel preview /api/files/download URLs to paired backend origin to avoid SSO login redirects', async () => {
+    const payload = Buffer.from('%PDF-1.7\nNormalized origin PDF');
+    const destPath = path.join(tmpRoot, 'job-norm', 'doc.pdf');
+    let requestedUrl = '';
+    let requestedApiKey: string | undefined;
+
+    const res = await downloadAndVerifyFile({
+      url: 'https://fluxa81-eyqcpmzig-fluxa10.vercel.app/api/files/download?key=abc&expires=999&signature=sig1',
+      destPath,
+      jobId: 'job-norm',
+      backendUrl: 'https://fluxa16.vercel.app',
+      apiKey: 'fluxa_0123456789abcdef',
+      connectorId: 'win-conn-1',
+      fetchImpl: async (input, init) => {
+        requestedUrl = String(input);
+        requestedApiKey = (init?.headers as Record<string, string>)?.['x-api-key'];
+        return makeMockResponse(payload, 200, { 'content-type': 'application/pdf' });
+      },
+    });
+
+    assert.equal(res.success, true);
+    assert.equal(
+      requestedUrl,
+      'https://fluxa16.vercel.app/api/files/download?key=abc&expires=999&signature=sig1'
+    );
+    assert.equal(requestedApiKey, 'fluxa_0123456789abcdef');
+  });
+
   it('validates PDF, PNG, JPEG, and 12-byte WebP signatures correctly', async () => {
     const webp = path.join(tmpRoot, 'img.webp');
     const webpBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP')]);

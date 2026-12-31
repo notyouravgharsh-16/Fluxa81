@@ -183,6 +183,32 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
   if (downloadUrl.startsWith('/')) {
     const base = (backendUrl || DEFAULT_BACKEND_URL).replace(/\/+$/, '');
     downloadUrl = `${base}${downloadUrl}`;
+  } else if (backendUrl) {
+    // Vercel deployment-protection preview hosts (*.vercel.app) redirect /api/files/download to SSO login.
+    // Rewrite ONLY /api/files/download on mismatched *.vercel.app hosts to the paired backend origin (HMAC ignores host).
+    try {
+      const target = new URL(downloadUrl);
+      const backend = new URL(backendUrl);
+      if (
+        target.pathname === '/api/files/download' &&
+        target.origin !== backend.origin &&
+        target.hostname.toLowerCase().endsWith('.vercel.app') &&
+        backend.hostname.toLowerCase().endsWith('.vercel.app')
+      ) {
+        const originalOrigin = target.origin;
+        target.protocol = backend.protocol;
+        target.host = backend.host;
+        downloadUrl = target.toString();
+        log('DOWNLOAD_ORIGIN_NORMALIZED: Rewrote Vercel preview host to paired backend origin', 'info', {
+          jobId,
+          fromOrigin: originalOrigin,
+          toOrigin: backend.origin,
+          pathname: target.pathname,
+        });
+      }
+    } catch {
+      // Leave downloadUrl untouched if parsing fails
+    }
   }
 
   // Disk safety margin check
