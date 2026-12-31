@@ -8,7 +8,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const parsed = createPrintJobSchema.parse({
-      id: body.jobId,
+      // Do not trust client-supplied jobId or estimatedCost.
       organizationId: body.organizationId || body.shopId || body.organization,
       title: body.title || "Print Job",
       description: body.description || "",
@@ -25,7 +25,7 @@ export async function POST(req: NextRequest) {
         (Array.isArray(body.files)
           ? body.files.reduce((a: number, f: any) => a + (Number(f.pageCount || f.pages) || 1), 0)
           : 1),
-      estimatedCost: body.estimatedCost || 0,
+      estimatedCost: 0,
       fileHistory: body.fileHistory || "",
       files: Array.isArray(body.files)
         ? body.files.map((f: any) => ({

@@ -43,6 +43,13 @@ class MainActivity : ComponentActivity() {
             if (checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 missing.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
             }
+        } else {
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                missing.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                missing.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            }
         }
         if (missing.isNotEmpty()) {
             discoveryPermissions.launch(missing.toTypedArray())
@@ -184,9 +191,14 @@ class MainActivity : ComponentActivity() {
                                         NavigationTab.DEVICES -> {
                                             PrintersScreen(
                                                 printers = uiState.printers,
+                                                discoveryWarning = uiState.discoveryWarning,
                                                 onTestPrint = { printer -> viewModel.triggerTestPrint(printer) },
                                                 onDiscoverPrinters = { discoverPrinters() },
-                                                onConfigurePrinter = { id, protocol, width -> viewModel.configurePrinter(id, protocol, width) }
+                                                onConfigurePrinter = { id, protocol, width -> viewModel.configurePrinter(id, protocol, width) },
+                                                onSaveManualPrinter = { host, protocol, port, name, existingId, onResult ->
+                                                    viewModel.addOrUpdateManualPrinter(host, protocol, port, name, existingId, onResult)
+                                                },
+                                                onRemoveManualPrinter = { id -> viewModel.removeManualPrinter(id) }
                                             )
                                         }
                                         NavigationTab.ACTIVITY -> {

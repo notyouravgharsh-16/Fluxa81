@@ -367,20 +367,20 @@ class IppPrinterTransport(
                 }
 
                 if (response.header("Content-Type")?.substringBefore(';')?.trim() != "application/ipp") {
-                    return@withContext PrintResult.Failure(jobId, "IPP_INVALID_CONTENT_TYPE", "TRANSFER: IPP endpoint returned a non-IPP response; acceptance cannot be verified.", transportType)
+                    return@withContext PrintResult.Failure(jobId, "IPP_INVALID_CONTENT_TYPE", "TRANSFER: IPP endpoint returned a non-IPP response; acceptance cannot be verified.", transportType, deliveryUncertain = true)
                 }
                 val responseSource = response.body?.source()
                 responseSource?.request(1024L * 1024 + 1)
                 if (responseSource != null && responseSource.buffer.size > 1024 * 1024) {
-                    return@withContext PrintResult.Failure(jobId, "IPP_RESPONSE_TOO_LARGE", "TRANSFER: IPP response exceeds 1 MiB; delivery is unconfirmed. Inspect the printer before retrying.", transportType)
+                    return@withContext PrintResult.Failure(jobId, "IPP_RESPONSE_TOO_LARGE", "TRANSFER: IPP response exceeds 1 MiB; delivery is unconfirmed. Inspect the printer before retrying.", transportType, deliveryUncertain = true)
                 }
                 val responseBodyBytes = responseSource?.readByteArray() ?: byteArrayOf()
                 val ippResponse = IppPacketEncoder.parseResponseStatus(responseBodyBytes)
                 if (ippResponse.requestId != 1) {
-                    return@withContext PrintResult.Failure(jobId, "IPP_RESPONSE_ID_MISMATCH", "TRANSFER: Response does not match the submitted request; delivery is unconfirmed.", transportType)
+                    return@withContext PrintResult.Failure(jobId, "IPP_RESPONSE_ID_MISMATCH", "TRANSFER: Response does not match the submitted request; delivery is unconfirmed.", transportType, deliveryUncertain = true)
                 }
                 if (ippResponse.statusCode == 1) {
-                    return@withContext PrintResult.Failure(jobId, "IPP_OPTIONS_SUBSTITUTED", "TRANSFER: Printer ignored or substituted requested options despite attribute fidelity. Job may have printed; inspect output before retrying.", transportType)
+                    return@withContext PrintResult.Failure(jobId, "IPP_OPTIONS_SUBSTITUTED", "TRANSFER: Printer ignored or substituted requested options despite attribute fidelity. Job may have printed; inspect output before retrying.", transportType, deliveryUncertain = true)
                 }
 
                 if (ippResponse.isSuccess) {
@@ -441,12 +441,15 @@ class IppPrinterTransport(
                 }
             }
         } catch (e: Exception) {
+            // Connection/read failures during POST Print-Job may occur after the printer received bytes.
+            val uncertain = e !is java.net.ConnectException && e !is java.net.UnknownHostException
             PrintResult.Failure(
                 jobId = jobId,
                 errorCode = "IPP_CONNECTION_ERROR",
                 message = "Failed to communicate with IPP printer at $ippEndpointUrl: ${e.localizedMessage}",
                 transport = transportType,
-                isRetryable = true,
+                isRetryable = !uncertain,
+                deliveryUncertain = uncertain,
                 cause = e
             )
         }
@@ -459,7 +462,7 @@ class IppPrinterTransport(
         initialAttrs: IppPacketEncoder.IppJobAttributes
     ): IppPacketEncoder.IppJobAttributes {
         var latest = initialAttrs
-        val maxPolls = 4
+        val maxPolls = 12
         for (attempt in 0 until maxPolls) {
             try {
                 val requestId = 100 + attempt
@@ -479,7 +482,13 @@ class IppPrinterTransport(
                     if (!resp.isSuccessful) return latest
                     val ct = resp.header("Content-Type")?.substringBefore(';')?.trim()
                     if (ct != "application/ipp") return latest
-                    val bytes = resp.body?.bytes() ?: return latest
+                    val source = resp.body?.source() ?: return latest
+                    source.request(1024L * 1024 + 1)
+                    if (source.buffer.size > 1024 * 1024) {
+                        logWarn("IPP", "Get-Job-Attributes response exceeded 1 MiB for job #$ippJobId")
+                        return latest
+                    }
+                    val bytes = source.readByteArray()
                     val status = IppPacketEncoder.parseResponseStatus(bytes)
                     if (!status.isSuccess) return latest
                     latest = IppPacketEncoder.parseJobAttributes(bytes)
@@ -487,10 +496,11 @@ class IppPrinterTransport(
                         return latest
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logWarn("IPP", "pollJobCompletion failed for job #$ippJobId attempt=$attempt: ${e.message}")
                 return latest
             }
-            kotlinx.coroutines.delay(500L)
+            kotlinx.coroutines.delay(if (attempt < 4) 500L else 1000L)
         }
         return latest
     }

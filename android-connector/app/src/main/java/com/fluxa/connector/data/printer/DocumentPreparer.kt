@@ -1,5 +1,6 @@
 package com.fluxa.connector.data.printer
 
+import com.fluxa.connector.data.printer.pwg.PwgRasterEncoder
 import com.fluxa.connector.data.printer.raster.DocumentRenderer
 import com.fluxa.connector.data.printer.raster.PdfRasterizer
 import com.fluxa.connector.domain.model.PrinterDeviceItem
@@ -22,10 +23,21 @@ object DocumentPreparer {
         config: PrintConfig = PrintConfig()
     ): PreparedDocument {
         if (!plan.convert) return PreparedDocument(source, false)
-        val output = File.createTempFile("driver-", if (plan.protocol == PrinterProtocol.ESC_POS) ".bin" else ".pdf", source.parentFile)
+        val ext = when {
+            plan.outputMimeType == PwgRasterEncoder.MIME_TYPE -> ".pwg"
+            plan.protocol == PrinterProtocol.ESC_POS -> ".bin"
+            else -> ".pdf"
+        }
+        val output = File.createTempFile("driver-", ext, source.parentFile)
         try {
-            when (plan.protocol) {
-                PrinterProtocol.ESC_POS -> output.outputStream().use { stream ->
+            when {
+                plan.outputMimeType == PwgRasterEncoder.MIME_TYPE -> PwgRasterEncoder.encodeFile(
+                    sourceFile = source,
+                    outputFile = output,
+                    config = config,
+                    capabilities = printer.capabilities
+                )
+                plan.protocol == PrinterProtocol.ESC_POS -> output.outputStream().use { stream ->
                     PdfRasterizer.rasterizeToEscPos(
                         pdfFile = source,
                         targetWidthDots = printer.rasterWidthDots,

@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import Store from 'electron-store';
 import { autoUpdater } from 'electron-updater';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import {
   cleanupJobTempDir,
   cleanupStaleTempFiles,
@@ -27,6 +28,8 @@ import {
   toLogicalPrinter,
 } from './printer-discovery';
 import {
+  DEFAULT_BACKEND_URL,
+  migrateLegacyBackendUrl,
   redact,
   sanitizeFileSegment,
   sanitizeLogMessage,
@@ -67,7 +70,7 @@ const store = new Store<ConnectorStore>({
     connectorId: crypto.randomUUID(),
     connectorStatus: 'STARTING',
     lastSync: '',
-    backendUrl: process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app',
+    backendUrl: process.env.FLUXA_API_URL || DEFAULT_BACKEND_URL,
   },
 });
 
@@ -329,7 +332,11 @@ async function registerSingleSystemPrinter(
     return null;
   }
 
-  const result = (await response.json().catch(() => ({}))) as any;
+  const result = (await response.json().catch((err: any) => {
+    addLog(`Register response JSON parse failed for ${p.name}: ${err?.message || err}`, 'warn', 'Provisioning', 'Warning');
+    return null;
+  })) as any;
+  if (!result) return null;
   const supportedSizes =
     process.platform === 'win32' ? await queryPrinterSupportedPaperSizes(p.name) : [];
   const enriched: SystemPrinterInfo = {
@@ -635,24 +642,44 @@ async function claimJobOnCloud(
   const connectorId = getStoreValue('connectorId');
   if (!token || !connectorId) return { ok: false, error: 'Connector not paired.' };
 
-  const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/claim`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': token,
-      'x-connector-id': connectorId,
-    },
-    body: JSON.stringify({
-      connectorId,
-      ...(printerId ? { printerId } : {}),
-    }),
-  });
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const response = await fetch(`${backendUrl}/api/v1/connector/jobs/${encodeURIComponent(jobId)}/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': token,
+        'x-connector-id': connectorId,
+      },
+      body: JSON.stringify({
+        connectorId,
+        ...(printerId ? { printerId } : {}),
+      }),
+    });
 
-  const body = (await response.json().catch(() => ({}))) as any;
-  if (!response.ok) {
-    return { ok: false, status: response.status, error: body.error || response.statusText };
+    const body = (await response.json().catch(() => ({}))) as any;
+    if (response.ok) {
+      return { ok: true, status: response.status, job: body.job };
+    }
+
+    const errText = String(body.error || response.statusText || '');
+    const isTransientTxTimeout =
+      response.status >= 500 ||
+      /transaction already closed|expired transaction|timed? out/i.test(errText);
+    if (isTransientTxTimeout && attempt < maxAttempts) {
+      addLog(
+        `Claim attempt ${attempt}/${maxAttempts} hit transient backend error for job ${jobId} (HTTP ${response.status}); retrying in ${attempt * 1000}ms...`,
+        'warn',
+        'Cloud',
+        'Retrying'
+      );
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+      continue;
+    }
+
+    return { ok: false, status: response.status, error: errText };
   }
-  return { ok: true, status: response.status, job: body.job };
+  return { ok: false, error: 'CLAIM_RETRY_EXHAUSTED' };
 }
 
 async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<void> {
@@ -664,8 +691,23 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
 
   let leaseRenewalTimer: NodeJS.Timeout | null = null;
   const startLeaseRenewal = () => {
-    leaseRenewalTimer = setInterval(() => {
-      void claimJobOnCloud(job.id, targetPrinter.id).catch(() => undefined);
+    leaseRenewalTimer = setInterval(async () => {
+      try {
+        const res = await claimJobOnCloud(job.id, targetPrinter.id);
+        if (!res.ok) {
+          addLog(
+            `Lease renewal failed for job ${job.id} (${res.status ?? 'network'}): ${res.error || 'unknown'}`,
+            res.status === 409 ? 'error' : 'warn',
+            'Lease',
+            res.status === 409 ? 'Lost' : 'Warning'
+          );
+          if (res.status === 409 || res.status === 404) {
+            stopLeaseRenewal();
+          }
+        }
+      } catch (err: any) {
+        addLog(`Lease renewal exception for job ${job.id}: ${err?.message || err}`, 'warn', 'Lease', 'Warning');
+      }
     }, 3 * 60 * 1000);
   };
   const stopLeaseRenewal = () => {
@@ -768,11 +810,23 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
       tempFiles.push(rawPath);
 
       const sig = await verifyBinarySignature(rawPath, file.mimeType);
+      let effectiveMimeType = file.mimeType;
       if (!sig.success) {
-        throw new Error(`DOCUMENT_VALIDATION_FAILED: ${sig.reason || 'invalid signature'}`);
+        if (sig.detectedMimeType) {
+          addLog(
+            `MIME_MISMATCH_AUTODETECTED: File declared as ${file.mimeType} but magic bytes are ${sig.detectedMimeType}; using detected format.`,
+            'warn',
+            'Downloader',
+            'Warning',
+            { jobId: job.id, fileId: file.id, declaredMimeType: file.mimeType, detectedMimeType: sig.detectedMimeType }
+          );
+          effectiveMimeType = sig.detectedMimeType;
+        } else {
+          throw new Error(`DOCUMENT_VALIDATION_FAILED: ${sig.reason || 'invalid signature'}`);
+        }
       }
 
-      const norm = await normalizeDocument(rawPath, job.id, file.id, file.mimeType, jobTempDir, {
+      const norm = await normalizeDocument(rawPath, job.id, file.id, effectiveMimeType, jobTempDir, {
         paperSize: job.paperSize,
         orientation: job.orientation || 'PORTRAIT',
         fileIndex: file.fileIndex,
@@ -788,7 +842,7 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
         fileId: file.id,
         fileIndex: file.fileIndex,
         fileName: file.fileName,
-        mimeType: file.mimeType,
+        mimeType: effectiveMimeType,
         expectedSha256: file.checksumSha256,
         calculatedSha256: dlResult.sha256,
         rawPath,
@@ -816,6 +870,7 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
       if (alreadyQueued) {
         addLog(`Job ${job.id} already queued in Windows Spooler (#${alreadyQueued.id}); aborting duplicate submission.`, 'warn', 'PrintSpooler', 'Warning');
         journal.upsert(job.id, { phase: 'PRINTING', spoolerJobId: String(alreadyQueued.id) });
+        await cleanupJobTempDir(tempRoot, job.id);
         return;
       }
     }
@@ -1033,6 +1088,80 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
   }
 }
 
+async function createDiagnosticTestPdf(destPath: string, title: string, printerName: string, connectorId: string): Promise<void> {
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([595.28, 841.89]); // A4
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  page.drawText('FLUXA Windows Connector — Diagnostic Test Page', {
+    x: 48,
+    y: 770,
+    size: 18,
+    font: fontBold,
+    color: rgb(0.05, 0.08, 0.14),
+  });
+  page.drawText(`Title: ${title}`, { x: 48, y: 730, size: 12, font });
+  page.drawText(`Printer: ${printerName}`, { x: 48, y: 710, size: 12, font });
+  page.drawText(`Connector ID: ${connectorId}`, { x: 48, y: 690, size: 12, font });
+  page.drawText(`Timestamp: ${new Date().toISOString()}`, { x: 48, y: 670, size: 12, font });
+  page.drawText('If you can read this page, local PDF rendering and Windows spooler dispatch succeeded.', {
+    x: 48,
+    y: 630,
+    size: 11,
+    font,
+    color: rgb(0.2, 0.25, 0.35),
+  });
+
+  const bytes = await pdfDoc.save();
+  await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+  await fs.promises.writeFile(destPath, bytes);
+}
+
+async function runLocalDiagnosticTestJob(job: Job, targetPrinter: Printer): Promise<void> {
+  const connectorId = getStoreValue('connectorId');
+  const tempRoot = getTempRoot();
+  const jobTempDir = getJobTempDir(tempRoot, job.id);
+  const safeJob = sanitizeFileSegment(job.id, 'test');
+  const docToken = `FLUXA_TEST_${safeJob}`;
+  const pdfPath = path.join(jobTempDir, `${docToken}.pdf`);
+
+  try {
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Processing', printerId: targetPrinter.id, printerSystemName: targetPrinter.systemName }));
+    await createDiagnosticTestPdf(pdfPath, job.title, targetPrinter.systemName, connectorId);
+    addLog(`Generated local diagnostic test PDF for "${targetPrinter.systemName}".`, 'info', 'TestPrint', 'OK', { jobId: job.id });
+
+    await executeWindowsSilentPrint(
+      {
+        jobId: job.id,
+        documentToken: docToken,
+        targetPrinterSystemName: targetPrinter.systemName,
+        readyPdfPath: pdfPath,
+        localFilePath: pdfPath,
+        mimeType: 'application/pdf',
+        copies: 1,
+        requiresColor: Boolean(job.requiresColor),
+        duplex: false,
+        paperSize: job.paperSize || 'A4',
+        orientation: 'PORTRAIT',
+        tempDir: jobTempDir,
+      },
+      app.getAppPath(),
+      (msg, type, details) => addLog(msg, type, 'TestPrint', type === 'error' ? 'Failed' : 'OK', details)
+    );
+
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Completed', errorCode: undefined, errorMessage: undefined }));
+    addLog(`Local diagnostic test job "${job.title}" sent to "${targetPrinter.systemName}".`, 'success', 'TestPrint', 'Completed', { jobId: job.id });
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Failed', errorCode: 'LOCAL_TEST_FAILED', errorMessage: msg }));
+    addLog(`Local diagnostic test job failed on "${targetPrinter.systemName}": ${msg}`, 'error', 'TestPrint', 'Failed', { jobId: job.id });
+  } finally {
+    await cleanupJobTempDir(tempRoot, job.id);
+    syncRendererState();
+  }
+}
+
 async function submitLocalJob(rawJob: any) {
   if (!rawJob || typeof rawJob !== 'object') {
     throw new Error('Invalid job payload.');
@@ -1091,6 +1220,19 @@ async function submitLocalJob(rawJob: any) {
     return;
   }
 
+  const isLocalTest = Boolean(rawJob.isLocalTest) || (!rawJob.id && !rawJob.documentUrl && (!rawJob.files || rawJob.files.length === 0));
+  if (isLocalTest) {
+    activeJobIds.add(job.id);
+    void serializeOnPrinter(resolution.printer.systemName, async () => {
+      try {
+        await runLocalDiagnosticTestJob(job, resolution.printer!);
+      } finally {
+        activeJobIds.delete(job.id);
+      }
+    });
+    return;
+  }
+
   const targetPrinter = resolution.printer;
   activeJobIds.add(job.id);
   void serializeOnPrinter(targetPrinter.systemName, async () => {
@@ -1105,7 +1247,7 @@ async function submitLocalJob(rawJob: any) {
 function startBackgroundSync(win: BrowserWindow) {
   if (syncInterval) clearInterval(syncInterval);
 
-  syncInterval = setInterval(async () => {
+  const runSyncTick = async () => {
     if (isSyncInFlight) return;
     const token = getStoreValue('workspaceToken');
     const backendUrl = getStoreValue('backendUrl');
@@ -1220,6 +1362,11 @@ function startBackgroundSync(win: BrowserWindow) {
       isSyncInFlight = false;
       syncRendererState();
     }
+  };
+
+  void runSyncTick();
+  syncInterval = setInterval(() => {
+    void runSyncTick();
   }, 10_000);
 }
 
@@ -1247,6 +1394,15 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  // One-time migration for persisted configs still referencing legacy fluxa8.vercel.app host
+  const persistedUrl = getStoreValue('backendUrl');
+  if (persistedUrl) {
+    const migratedUrl = migrateLegacyBackendUrl(persistedUrl);
+    if (migratedUrl !== persistedUrl) {
+      setStoreValue('backendUrl', migratedUrl);
+      addLog(`Migrated legacy backend URL to ${migratedUrl}`, 'info', 'System', 'Migrated');
+    }
+  }
   journal = new JobJournal(getJournalPath());
   await cleanupStaleTempFiles(getTempRoot());
   await reconcileJobs();
@@ -1280,7 +1436,7 @@ ipcMain.handle('pair-workspace', async (_e, config: { token?: string; backendUrl
   const token = String(config.token || '').trim();
   if (!token) throw new Error('Workspace Token is required.');
   const backendUrl = validateBackendUrl(
-    config.backendUrl || process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app'
+    config.backendUrl || process.env.FLUXA_API_URL || DEFAULT_BACKEND_URL
   );
   const connectorId = getStoreValue('connectorId');
 

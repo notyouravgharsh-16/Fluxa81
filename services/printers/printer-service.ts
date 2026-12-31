@@ -127,6 +127,7 @@ const discoveryUpsertSchema = z.object({
   connectionType: z.enum(["USB", "WIFI", "ETHERNET", "BLUETOOTH", "IPP", "NETWORK_IP", "CLOUD"]).default("NETWORK_IP"),
   supportedFileTypes: z.array(z.string()).optional(),
   connectorId: z.string().optional(),
+  reportedStatus: z.enum(["ONLINE", "OFFLINE", "BUSY", "ERROR", "MAINTENANCE", "PAUSED"]).optional(),
 });
 
 export async function updatePrinterTelemetry(id: string, data: any) {
@@ -153,7 +154,7 @@ export async function updatePrinterTelemetry(id: string, data: any) {
 
 export async function upsertPrinterFromDiscovery(organizationId: string, printerData: any) {
   // Called by Desktop/Android Connector discovery & heartbeat
-  const validated = discoveryUpsertSchema.parse(printerData);
+  const { reportedStatus, ...validated } = discoveryUpsertSchema.parse(printerData);
 
   const existing = await prisma.printer.findUnique({
     where: {
@@ -164,8 +165,9 @@ export async function upsertPrinterFromDiscovery(organizationId: string, printer
     },
   });
 
-  let nextStatus: "ONLINE" | "BUSY" = "ONLINE";
-  if (existing) {
+  let nextStatus: "ONLINE" | "OFFLINE" | "BUSY" | "ERROR" | "MAINTENANCE" | "PAUSED" =
+    reportedStatus ?? "ONLINE";
+  if (existing && (reportedStatus === undefined || reportedStatus === "ONLINE")) {
     const activeJobsCount = await prisma.printJob.count({
       where: {
         organizationId,
@@ -194,7 +196,7 @@ export async function upsertPrinterFromDiscovery(organizationId: string, printer
     create: {
       organizationId,
       ...validated,
-      status: "ONLINE",
+      status: nextStatus,
       lastSeenAt: new Date(),
     },
   });

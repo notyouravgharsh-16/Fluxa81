@@ -37,7 +37,7 @@ class NetworkConnectorRepository(
     private val spoolStorage: SpoolStorage,
     private val printerEngine: PrinterPrintRepository = CompositePrinterEngine(context),
     private val printerDiscovery: PrinterDiscoveryRepository = AndroidPrinterDiscoveryRepository(context),
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val isForegroundPrintUiAvailable: () -> Boolean = { true },
     private val jobStateStore: LocalJobStateStore = LocalJobStateStore(context)
 ) : ConnectorRepository {
@@ -92,11 +92,38 @@ class NetworkConnectorRepository(
     )
     override val connectionStatus: Flow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
+    private fun resolveDeviceHostname(): String {
+        return try {
+            val manufacturer = android.os.Build.MANUFACTURER?.trim().orEmpty()
+            val model = android.os.Build.MODEL?.trim().orEmpty()
+            val combined = when {
+                model.isNotEmpty() && manufacturer.isNotEmpty() && !model.startsWith(manufacturer, ignoreCase = true) ->
+                    "$manufacturer $model"
+                model.isNotEmpty() -> model
+                manufacturer.isNotEmpty() -> manufacturer
+                else -> "Android-Terminal"
+            }
+            combined.replace(Regex("\\s+"), "-")
+        } catch (_: Throwable) {
+            "Android-Terminal"
+        }
+    }
+
+    private fun resolveDeviceIpAddress(): String {
+        return try {
+            AndroidPrinterDiscoveryRepository.resolveLocalIpAddress(context).orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private val _connectorInfo = MutableStateFlow(
         ConnectorInfo(
             connectorId = storage.connectorId,
             organizationId = storage.organizationId ?: "",
             organizationName = storage.organizationName ?: "FLUXA Workspace",
+            hostname = resolveDeviceHostname(),
+            ipAddress = resolveDeviceIpAddress(),
             backendUrl = storage.backendUrl,
             lastSyncTimestamp = storage.lastSyncTimestamp
         )
@@ -109,6 +136,8 @@ class NetworkConnectorRepository(
 
     private val _printers = MutableStateFlow<List<PrinterDeviceItem>>(emptyList())
     override val printers: Flow<List<PrinterDeviceItem>> = _printers.asStateFlow()
+
+    override val discoveryWarning: Flow<String?> = printerDiscovery.discoveryWarning
 
     private val _activityLogs = MutableStateFlow<List<LogEntryItem>>(emptyList())
     override val activityLogs: Flow<List<LogEntryItem>> = _activityLogs.asStateFlow()
@@ -129,7 +158,8 @@ class NetworkConnectorRepository(
         )
         downloader = ApiClientFactory.createDownloader(
             tokenProvider = { storage.workspaceToken },
-            terminalIdProvider = { storage.connectorId }
+            terminalIdProvider = { storage.connectorId },
+            allowedOriginProvider = { storage.backendUrl }
         )
 
         // Purge abandoned temp files on cold start & observe printer discovery updates for waiting jobs
@@ -175,16 +205,24 @@ class NetworkConnectorRepository(
 
     private fun reinitializeApi(baseUrl: String, token: String) {
         api = ApiClientFactory.create(baseUrl, { token }, { storage.connectorId })
-        downloader = ApiClientFactory.createDownloader({ token }, { storage.connectorId })
+        downloader = ApiClientFactory.createDownloader(
+            tokenProvider = { token },
+            terminalIdProvider = { storage.connectorId },
+            allowedOriginProvider = { baseUrl }
+        )
     }
 
     override suspend fun pairWorkspace(token: String, backendUrl: String): Result<ConnectorInfo> {
         val cleanToken = token.trim()
         val cleanUrl = backendUrl.trim().removeSuffix("/")
 
-        reinitializeApi(cleanUrl, cleanToken)
-
         return try {
+            val parsed = URI(cleanUrl)
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+            if (scheme !in listOf("https", "http") || parsed.host.isNullOrBlank()) {
+                return Result.failure(Exception("Invalid backend URL: must start with https:// or http:// and include a valid host."))
+            }
+            reinitializeApi(cleanUrl, cleanToken)
             val response = api.verifyApiKey()
             if (response.isSuccessful) {
                 val body = response.body()
@@ -196,6 +234,8 @@ class NetworkConnectorRepository(
                         connectorId = storage.connectorId,
                         organizationId = body.organizationId,
                         organizationName = orgName,
+                        hostname = resolveDeviceHostname(),
+                        ipAddress = resolveDeviceIpAddress(),
                         backendUrl = cleanUrl,
                         lastSyncTimestamp = System.currentTimeMillis()
                     )
@@ -248,6 +288,47 @@ class NetworkConnectorRepository(
 
     override suspend fun configurePrinter(printerId: String, protocol: PrinterProtocol, rasterWidthDots: Int): Result<Unit> =
         printerDiscovery.configurePrinter(printerId, protocol, rasterWidthDots)
+
+    override suspend fun addOrUpdateManualPrinter(
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String?,
+        existingId: String?
+    ): Result<PrinterDeviceItem> {
+        val result = printerDiscovery.addOrUpdateManualPrinter(host, protocol, port, displayName, existingId)
+        result.onSuccess { device ->
+            addLog(
+                LogLevel.INFO,
+                "Printer",
+                "Saved manual printer '${device.name}' (${device.ipAddress}:${device.port}, protocol=${device.protocol.name}, status=${device.status.name})",
+                printerId = device.id,
+                transport = device.connectionType.name
+            )
+            if (storage.isPaired()) {
+                scope.launch { syncCloudNow() }
+            }
+        }.onFailure { err ->
+            addLog(
+                LogLevel.WARN,
+                "Printer",
+                "Failed to save manual printer ($host:$port): ${err.message}",
+                errorCategory = "MANUAL_PRINTER"
+            )
+        }
+        return result
+    }
+
+    override suspend fun removeManualPrinter(printerId: String): Result<Unit> {
+        val result = printerDiscovery.removeManualPrinter(printerId)
+        result.onSuccess {
+            addLog(LogLevel.INFO, "Printer", "Removed manual printer $printerId", printerId = printerId)
+            if (storage.isPaired()) {
+                scope.launch { syncCloudNow() }
+            }
+        }
+        return result
+    }
 
     override suspend fun setUseSystemPrintService(enabled: Boolean): Result<Unit> {
         storage.useSystemPrintService = enabled
@@ -313,6 +394,8 @@ class NetworkConnectorRepository(
     private fun resolveTargetPrinterForJob(job: PrintJobItem): PrinterSelectionOutcome {
         val direct = selectTargetPrinter(
             targetPrinterId = job.targetPrinterId,
+            targetMacAddress = job.targetMacAddress,
+            targetIpAddress = job.targetIpAddress,
             preferredName = job.printerName,
             printers = _printers.value
         )
@@ -330,10 +413,16 @@ class NetworkConnectorRepository(
             return@withLock try {
                 val printerDtos = _printers.value.map { toPrinterHeartbeatDto(it) }
 
+                val liveHostname = resolveDeviceHostname()
+                val liveIp = resolveDeviceIpAddress()
+                if (liveHostname != _connectorInfo.value.hostname || liveIp != _connectorInfo.value.ipAddress) {
+                    _connectorInfo.update { it.copy(hostname = liveHostname, ipAddress = liveIp) }
+                }
+
                 val request = CompositeHeartbeatRequest(
                     connectorId = storage.connectorId,
-                    hostname = _connectorInfo.value.hostname,
-                    ipAddress = _connectorInfo.value.ipAddress,
+                    hostname = liveHostname,
+                    ipAddress = liveIp,
                     version = _connectorInfo.value.version,
                     status = "ONLINE",
                     printers = printerDtos
@@ -685,7 +774,14 @@ class NetworkConnectorRepository(
                         notes = "Acquired by Android Connector ${storage.connectorId}"
                     )
                 )
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                addLog(
+                    LogLevel.WARN,
+                    "StatusSync",
+                    "Failed to report CLAIMED status for job $jobId: ${DiagnosticLogger.redact(e.message)}",
+                    jobId = jobId
+                )
+            }
 
             // 2. Multi-file Sequential Binary Download & Strict Checksum Verification
             val filesToDownload = if (refreshedJob.files.isNotEmpty()) {
@@ -1023,7 +1119,16 @@ class NetworkConnectorRepository(
         val leaseRenewalJob = scope.launch {
             while (isActive) {
                 delay(3 * 60 * 1000L)
-                runCatching { executeClaimWithRetry(jobId, job.targetPrinterId, maxAttempts = 1) }
+                val renewal = runCatching { executeClaimWithRetry(jobId, job.targetPrinterId, maxAttempts = 1) }
+                val err = renewal.exceptionOrNull() ?: renewal.getOrNull()?.exceptionOrNull()
+                if (err != null) {
+                    addLog(
+                        LogLevel.WARN,
+                        "Lease",
+                        "Lease renewal failed for job $jobId: ${DiagnosticLogger.redact(err.message)}",
+                        jobId = jobId
+                    )
+                }
             }
         }
 
@@ -1113,7 +1218,7 @@ class NetworkConnectorRepository(
                             failureReason = note
                         )
                         try {
-                            api.updateJobStatus(
+                            val resp = api.updateJobStatus(
                                 jobId,
                                 UpdateJobStatusRequest(
                                     connectorId = storage.connectorId,
@@ -1127,7 +1232,12 @@ class NetworkConnectorRepository(
                                     notes = note
                                 )
                             )
-                        } catch (_: Exception) {}
+                            if (!resp.isSuccessful) {
+                                addLog(LogLevel.WARN, "StatusSync", "Backend rejected PRINT_SUBMITTED (uncertain) for job $jobId: HTTP ${resp.code()}", jobId = jobId)
+                            }
+                        } catch (e: Exception) {
+                            addLog(LogLevel.WARN, "StatusSync", "Failed to report PRINT_SUBMITTED (uncertain) for job $jobId: ${DiagnosticLogger.redact(e.message)}", jobId = jobId)
+                        }
                         postJobEventSafe(
                             jobId,
                             "RECONCILIATION_REQUIRED",
@@ -1173,7 +1283,7 @@ class NetworkConnectorRepository(
         }
 
         try {
-            api.updateJobStatus(
+            val resp = api.updateJobStatus(
                 jobId,
                 UpdateJobStatusRequest(
                     connectorId = storage.connectorId,
@@ -1185,7 +1295,12 @@ class NetworkConnectorRepository(
                     notes = submittedNotes
                 )
             )
-        } catch (_: Exception) {}
+            if (!resp.isSuccessful) {
+                addLog(LogLevel.WARN, "StatusSync", "Backend rejected PRINT_SUBMITTED for job $jobId: HTTP ${resp.code()}", jobId = jobId)
+            }
+        } catch (e: Exception) {
+            addLog(LogLevel.WARN, "StatusSync", "Failed to report PRINT_SUBMITTED for job $jobId: ${DiagnosticLogger.redact(e.message)}", jobId = jobId)
+        }
 
         return if (allFilesConfirmedComplete) {
             jobStateStore.markCompleted(jobId, lastSpoolerJobId)
@@ -1207,7 +1322,7 @@ class NetworkConnectorRepository(
                 currentState = "COMPLETED"
             )
             try {
-                api.updateJobStatus(
+                val resp = api.updateJobStatus(
                     jobId,
                     UpdateJobStatusRequest(
                         connectorId = storage.connectorId,
@@ -1219,7 +1334,12 @@ class NetworkConnectorRepository(
                         notes = "Physical output confirmed completed on ${targetPrinter.name}"
                     )
                 )
-            } catch (_: Exception) {}
+                if (!resp.isSuccessful) {
+                    addLog(LogLevel.WARN, "StatusSync", "Backend rejected COMPLETED for job $jobId: HTTP ${resp.code()}", jobId = jobId)
+                }
+            } catch (e: Exception) {
+                addLog(LogLevel.WARN, "StatusSync", "Failed to report COMPLETED for job $jobId: ${DiagnosticLogger.redact(e.message)}", jobId = jobId)
+            }
             Result.success(completedJob ?: job)
         } else {
             jobStateStore.markSubmitted(
@@ -1373,7 +1493,7 @@ class NetworkConnectorRepository(
         )
 
         try {
-            api.updateJobStatus(
+            val resp = api.updateJobStatus(
                 jobId,
                 UpdateJobStatusRequest(
                     connectorId = storage.connectorId,
@@ -1384,7 +1504,12 @@ class NetworkConnectorRepository(
                     notes = redactedMessage
                 )
             )
-        } catch (_: Exception) {}
+            if (!resp.isSuccessful) {
+                addLog(LogLevel.WARN, "StatusSync", "Backend rejected FAILED for job $jobId: HTTP ${resp.code()}", jobId = jobId)
+            }
+        } catch (e: Exception) {
+            addLog(LogLevel.WARN, "StatusSync", "Failed to report FAILED for job $jobId: ${DiagnosticLogger.redact(e.message)}", jobId = jobId)
+        }
     }
 
     private fun updateJobState(jobId: String, transform: (PrintJobItem) -> PrintJobItem): PrintJobItem? {
@@ -1650,6 +1775,8 @@ class NetworkConnectorRepository(
             downloadProgress = if (hasVerifiedSpool || stateEnum in listOf(JobState.COMPLETED, JobState.PROCESSING, JobState.PRINTING, JobState.READY)) 1f else 0f,
             files = mappedFiles,
             targetPrinterId = dto.printerId,
+            targetMacAddress = dto.printer?.macAddress,
+            targetIpAddress = dto.printer?.ipAddress,
             printAttemptId = persisted?.printAttemptId ?: dto.currentPrintAttemptId,
             spoolerJobId = persisted?.spoolerJobId ?: dto.lastSpoolerJobId,
             isPhysicalOutcomeUncertain = uncertainOutcome

@@ -102,7 +102,11 @@ class CompositePrinterEngine(
                     onProgress
                 )) {
                     is PrintResult.Failure -> {
-                        failureResult = stepResult
+                        failureResult = if (i > 0 && !stepResult.deliveryUncertain) {
+                            stepResult.copy(deliveryUncertain = true)
+                        } else {
+                            stepResult
+                        }
                         break
                     }
                     is PrintResult.Success -> {
@@ -136,8 +140,9 @@ class CompositePrinterEngine(
             try { prepared?.close() } finally { lock.unlock() }
         }
 
-        // Automatically fall back to Android Print Framework when raw USB OTG fails.
+        // Automatically fall back to Android Print Framework only when zero bytes were sent over raw USB OTG.
         if (result is PrintResult.Failure &&
+            !result.deliveryUncertain &&
             engine !is AndroidPrintFrameworkTransport &&
             effectivePrinter.connectionType == PrinterConnectionType.USB_OTG &&
             fallbackToSystemPrintOnRawUsbFailure() &&

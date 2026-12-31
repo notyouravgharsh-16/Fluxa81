@@ -4,6 +4,7 @@ import {
   claimPrintJob,
   resolveConnectorForApiRequest,
 } from "@/services/connector/connector-service";
+import { resolveRequestOrigin } from "@/services/storage/supabase-storage";
 
 export async function POST(
   req: NextRequest,
@@ -21,20 +22,30 @@ export async function POST(
     if (!auth) return NextResponse.json({ error: "Invalid API Key" }, { status: 401 });
 
     const body = await req.json();
-    connectorId = body.connectorId;
+    connectorId =
+      (typeof body.connectorId === "string" && body.connectorId.trim()) ||
+      req.headers.get("x-connector-id")?.trim() ||
+      req.headers.get("x-terminal-id")?.trim() ||
+      "";
     const printerId = body.printerId;
 
-    if (!connectorId || typeof connectorId !== "string" || !connectorId.trim()) {
+    if (!connectorId) {
       return NextResponse.json({ error: "Missing connectorId" }, { status: 400 });
     }
 
     const connector = await resolveConnectorForApiRequest(
       auth.organization.id,
       auth.apiKeyId,
-      connectorId.trim()
+      connectorId
     );
 
-    const job = await claimPrintJob(auth.organization.id, connector.id, jobId, printerId);
+    const job = await claimPrintJob(
+      auth.organization.id,
+      connector.id,
+      jobId,
+      printerId,
+      { baseUrl: resolveRequestOrigin(req) }
+    );
     return NextResponse.json({ success: true, job });
   } catch (error: any) {
     const msg = error?.message || "Claim failed";

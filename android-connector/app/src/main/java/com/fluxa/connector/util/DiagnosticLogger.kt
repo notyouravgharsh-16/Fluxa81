@@ -13,7 +13,10 @@ object DiagnosticLogger {
 
     private val QUERY_SECRET_REGEX = Regex("([?&](?:signature|token|secret|key|x-amz-signature)=)[^&\\s]+", RegexOption.IGNORE_CASE)
     private val FLUXA_TOKEN_REGEX = Regex("(?:fluxa_[a-fA-F0-9]{12,}|FLX-TOK-[A-Za-z0-9_-]+)")
-    private val AUTH_HEADER_REGEX = Regex("((?:x-api-key|authorization|cookie|set-cookie)\\s*[:=]\\s*)[^\\s,;]+", RegexOption.IGNORE_CASE)
+    private val AUTH_HEADER_REGEX = Regex(
+        "((?:x-api-key|authorization|cookie|set-cookie)\\s*[:=]\\s*)(?:(Bearer|Basic)\\s+)?[^\\s,;]+",
+        RegexOption.IGNORE_CASE
+    )
 
     enum class Level { INFO, WARN, ERROR }
 
@@ -58,7 +61,10 @@ object DiagnosticLogger {
         if (raw.isNullOrEmpty()) return ""
         var cleaned = QUERY_SECRET_REGEX.replace(raw) { "${it.groupValues[1]}[REDACTED]" }
         cleaned = FLUXA_TOKEN_REGEX.replace(cleaned, "[REDACTED_KEY]")
-        cleaned = AUTH_HEADER_REGEX.replace(cleaned) { "${it.groupValues[1]}[REDACTED]" }
+        cleaned = AUTH_HEADER_REGEX.replace(cleaned) {
+            val scheme = it.groupValues[2].let { value -> if (value.isEmpty()) "" else "$value " }
+            "${it.groupValues[1]}$scheme[REDACTED]"
+        }
         return cleaned
     }
 

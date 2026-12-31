@@ -4,6 +4,7 @@ import com.fluxa.connector.util.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -41,8 +42,48 @@ enum class DownloadFailureStage {
 }
 
 class FileDownloader(
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val allowedOriginProvider: () -> String? = { null }
 ) {
+
+    private fun isSameOriginAsBackend(url: String): Boolean {
+        val allowedRaw = allowedOriginProvider()?.trim().orEmpty()
+        if (allowedRaw.isEmpty()) return true
+        val allowed = allowedRaw.toHttpUrlOrNull() ?: return false
+        val target = url.toHttpUrlOrNull() ?: return false
+        return allowed.scheme.equals(target.scheme, ignoreCase = true) &&
+            allowed.host.equals(target.host, ignoreCase = true) &&
+            allowed.port == target.port
+    }
+
+    private fun normalizeDownloadUrl(rawUrl: String): String {
+        val allowedRaw = allowedOriginProvider()?.trim().orEmpty()
+        if (allowedRaw.isEmpty()) return rawUrl
+        val allowed = allowedRaw.toHttpUrlOrNull() ?: return rawUrl
+        val target = rawUrl.toHttpUrlOrNull() ?: return rawUrl
+        // Avoid Vercel deployment-protection SSO redirects on internal preview *.vercel.app hosts
+        if (
+            target.encodedPath == "/api/files/download" &&
+            !target.host.equals(allowed.host, ignoreCase = true) &&
+            target.host.endsWith(".vercel.app", ignoreCase = true) &&
+            allowed.host.endsWith(".vercel.app", ignoreCase = true)
+        ) {
+            val rewritten = target.newBuilder()
+                .scheme(allowed.scheme)
+                .host(allowed.host)
+                .port(allowed.port)
+                .build()
+                .toString()
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.INFO,
+                component = "FileDownloader",
+                event = "DOWNLOAD_ORIGIN_NORMALIZED",
+                details = "Rewrote Vercel preview host ${target.host} to ${allowed.host} for /api/files/download"
+            )
+            return rewritten
+        }
+        return rawUrl
+    }
 
     suspend fun download(
         downloadUrl: String,
@@ -53,20 +94,23 @@ class FileDownloader(
         expectedBytes: Long? = null,
         onProgress: (bytesRead: Long, totalBytes: Long, progress: Float) -> Unit = { _, _, _ -> }
     ): DownloadResult = withContext(Dispatchers.IO) {
+        val effectiveDownloadUrl = normalizeDownloadUrl(downloadUrl)
         var responseToClose: okhttp3.Response? = null
         try {
             val requestBuilder = Request.Builder()
-                .url(downloadUrl)
+                .url(effectiveDownloadUrl)
                 .header("Accept", "*/*")
                 .header("Accept-Encoding", "identity")
                 .get()
 
-            if (!token.isNullOrBlank()) {
-                requestBuilder.header("x-api-key", token)
-            }
-            if (!terminalId.isNullOrBlank()) {
-                requestBuilder.header("x-terminal-id", terminalId)
-                requestBuilder.header("x-connector-id", terminalId)
+            if (isSameOriginAsBackend(effectiveDownloadUrl)) {
+                if (!token.isNullOrBlank()) {
+                    requestBuilder.header("x-api-key", token)
+                }
+                if (!terminalId.isNullOrBlank()) {
+                    requestBuilder.header("x-terminal-id", terminalId)
+                    requestBuilder.header("x-connector-id", terminalId)
+                }
             }
 
             val request = requestBuilder.build()
@@ -93,7 +137,15 @@ class FileDownloader(
             }
 
             val contentType = response.header("Content-Type")?.lowercase()
-            if (contentType != null && (contentType.contains("text/html") || contentType.contains("application/json"))) {
+            if (
+                contentType != null && (
+                    contentType.contains("text/html") ||
+                    contentType.contains("application/json") ||
+                    contentType.contains("text/plain") ||
+                    contentType.contains("application/xml") ||
+                    contentType.contains("text/xml")
+                )
+            ) {
                 val errorSnippet = try { response.body?.string()?.take(300) } catch (_: Exception) { "" }
                 targetTempFile.delete()
                 return@withContext DownloadResult.Failure(

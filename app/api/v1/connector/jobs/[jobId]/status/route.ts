@@ -22,7 +22,6 @@ export async function POST(
     const {
       status,
       notes,
-      connectorId,
       printAttemptId,
       spoolerJobId,
       errorStage,
@@ -30,8 +29,13 @@ export async function POST(
       completionConfidence,
       idempotencyKey,
     } = body;
+    const connectorId =
+      (typeof body.connectorId === "string" && body.connectorId.trim()) ||
+      req.headers.get("x-connector-id")?.trim() ||
+      req.headers.get("x-terminal-id")?.trim() ||
+      "";
 
-    if (!connectorId || typeof connectorId !== "string" || !connectorId.trim()) {
+    if (!connectorId) {
       return NextResponse.json({ error: "Missing connectorId" }, { status: 400 });
     }
 
@@ -42,7 +46,7 @@ export async function POST(
     const connector = await resolveConnectorForApiRequest(
       auth.organization.id,
       auth.apiKeyId,
-      connectorId.trim()
+      connectorId
     );
 
     const job = await updatePrintJobStatusFromConnector(

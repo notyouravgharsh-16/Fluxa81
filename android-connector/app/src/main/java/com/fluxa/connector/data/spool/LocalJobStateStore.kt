@@ -225,7 +225,13 @@ class LocalJobStateStore(
         return try {
             val wrapper = gson.fromJson(target.readText(), JournalSnapshot::class.java)
             wrapper?.jobs.orEmpty()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            com.fluxa.connector.util.DiagnosticLogger.log(
+                level = com.fluxa.connector.util.DiagnosticLogger.Level.ERROR,
+                component = "LocalJobStateStore",
+                event = "JOURNAL_READ_FAILED",
+                details = "Failed to parse ${target.name}: ${e.javaClass.simpleName}: ${e.message}"
+            )
             emptyMap()
         }
     }

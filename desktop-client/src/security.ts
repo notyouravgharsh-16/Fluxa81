@@ -50,6 +50,34 @@ export function encodePsCommand(script: string): string {
   return Buffer.from(script, 'utf16le').toString('base64');
 }
 
+export const DEFAULT_BACKEND_URL = 'https://fluxa16.vercel.app';
+export const LEGACY_BACKEND_HOST = 'fluxa8.vercel.app';
+
+export function migrateLegacyBackendUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.hostname.toLowerCase() === LEGACY_BACKEND_HOST) {
+      return DEFAULT_BACKEND_URL;
+    }
+  } catch {
+    return rawUrl;
+  }
+  return rawUrl;
+}
+
+/** Redacts query string & hash from URLs for safe diagnostic logging (origin + pathname only). */
+export function redactUrlForLog(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return sanitizeLogMessage(rawUrl.split('?', 1)[0].split('#', 1)[0]);
+  }
+}
+
 export function validateBackendUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) {

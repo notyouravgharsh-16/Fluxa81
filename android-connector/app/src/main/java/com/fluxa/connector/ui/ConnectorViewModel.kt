@@ -24,6 +24,7 @@ data class ConnectorUiState(
     val currentTab: NavigationTab = NavigationTab.DASHBOARD,
     val jobs: List<PrintJobItem> = emptyList(),
     val printers: List<PrinterDeviceItem> = emptyList(),
+    val discoveryWarning: String? = null,
     val logs: List<LogEntryItem> = emptyList(),
     val telemetry: SystemTelemetry = SystemTelemetry(),
     val useSystemPrintService: Boolean = false,
@@ -83,6 +84,11 @@ class ConnectorViewModel(
         viewModelScope.launch {
             repository.printers.collect { printerList ->
                 _uiState.update { it.copy(printers = printerList) }
+            }
+        }
+        viewModelScope.launch {
+            repository.discoveryWarning.collect { warning ->
+                _uiState.update { it.copy(discoveryWarning = warning) }
             }
         }
         viewModelScope.launch {
@@ -203,12 +209,21 @@ class ConnectorViewModel(
 
     fun enterDemoMode() {
         viewModelScope.launch {
-            repository.loadDemoWorkspace()
+            val result = repository.loadDemoWorkspace()
             _uiState.update {
-                it.copy(
-                    currentTab = NavigationTab.DASHBOARD,
-                    snackbarMessage = "Loaded Demo Print Workspace"
-                )
+                if (result.isSuccess) {
+                    it.copy(
+                        currentTab = NavigationTab.DASHBOARD,
+                        snackbarMessage = "Loaded Demo Print Workspace"
+                    )
+                } else {
+                    it.copy(
+                        pairingErrorMessage = result.exceptionOrNull()?.message
+                            ?: "Demo mode is disabled.",
+                        snackbarMessage = result.exceptionOrNull()?.message
+                            ?: "Demo mode is disabled."
+                    )
+                }
             }
         }
     }
@@ -249,6 +264,42 @@ class ConnectorViewModel(
             repository.configurePrinter(id, protocol, width).fold(
                 onSuccess = { _uiState.update { it.copy(snackbarMessage = "Printer profile saved and selected") } },
                 onFailure = { e -> _uiState.update { it.copy(snackbarMessage = "Printer configuration failed: ${e.message}") } }
+            )
+        }
+    }
+
+    fun addOrUpdateManualPrinter(
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String?,
+        existingId: String? = null,
+        onResult: (Result<PrinterDeviceItem>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = repository.addOrUpdateManualPrinter(host, protocol, port, displayName, existingId)
+            result.fold(
+                onSuccess = { device ->
+                    val reachMsg = if (device.status == PrinterStatus.OFFLINE) {
+                        "Saved '${device.name}' (currently unreachable on ${device.ipAddress}:${device.port})"
+                    } else {
+                        "Saved '${device.name}' (${device.status.name})"
+                    }
+                    _uiState.update { it.copy(snackbarMessage = reachMsg) }
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(snackbarMessage = "Could not save printer: ${e.message}") }
+                }
+            )
+            onResult(result)
+        }
+    }
+
+    fun removeManualPrinter(printerId: String) {
+        viewModelScope.launch {
+            repository.removeManualPrinter(printerId).fold(
+                onSuccess = { _uiState.update { it.copy(snackbarMessage = "Manual printer removed") } },
+                onFailure = { e -> _uiState.update { it.copy(snackbarMessage = "Could not remove printer: ${e.message}") } }
             )
         }
     }

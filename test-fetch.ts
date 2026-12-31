@@ -1,6 +1,6 @@
 async function run() {
   const token = 'FLX-TOK-71BE-PRN';
-  const backendUrl = 'https://fluxa8.vercel.app';
+  const backendUrl = 'https://fluxa16.vercel.app';
   
   try {
     const response = await fetch(`${backendUrl}/api/v1/connector/verify`, {

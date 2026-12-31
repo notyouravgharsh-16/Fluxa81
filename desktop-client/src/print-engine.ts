@@ -29,7 +29,7 @@ export interface PrintHandoffResult {
 
 /** Converts Electron `app.asar` paths into their unpacked sibling path for native executables. */
 export function resolveAsarUnpackedPath(candidatePath: string): string {
-  return candidatePath.replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked');
+  return candidatePath.replace(/app\.asar(?=[\\/]|$)/, 'app.asar.unpacked');
 }
 
 export function findSumatraExecutable(searchBases: string[]): string | null {
@@ -37,13 +37,20 @@ export function findSumatraExecutable(searchBases: string[]): string | null {
   for (const base of searchBases) {
     if (!base) continue;
     const unpacked = resolveAsarUnpackedPath(base);
-    candidates.push(
-      path.join(unpacked, 'SumatraPDF-3.4.6-32.exe'),
-      path.join(unpacked, 'SumatraPDF.exe'),
-      path.join(unpacked, 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF-3.4.6-32.exe'),
-      path.join(unpacked, 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF.exe'),
-      path.join(unpacked, 'bin', 'SumatraPDF.exe')
-    );
+    const parentOfDist =
+      path.basename(unpacked) === 'dist-electron' ? path.dirname(unpacked) : null;
+    const roots = parentOfDist ? [unpacked, parentOfDist] : [unpacked];
+    for (const root of roots) {
+      candidates.push(
+        path.join(root, 'SumatraPDF-3.4.6-32.exe'),
+        path.join(root, 'SumatraPDF.exe'),
+        path.join(root, 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF-3.4.6-32.exe'),
+        path.join(root, 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF.exe'),
+        path.join(root, 'bin', 'SumatraPDF.exe'),
+        path.join(root, 'app.asar.unpacked', 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF-3.4.6-32.exe'),
+        path.join(root, 'app.asar.unpacked', 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF.exe')
+      );
+    }
   }
   for (const c of candidates) {
     try {
@@ -137,6 +144,8 @@ export async function runSumatraBinary(
       resolve({ ok: false, error: 'SumatraPDF silent print timed out.' });
     }, timeoutMs);
 
+    // Always drain stdout so >64KB output cannot stall the child process.
+    child.stdout?.on('data', () => { /* drained */ });
     child.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
     child.on('error', (err) => {
       if (settled) return;
@@ -164,7 +173,8 @@ async function tryPdfToPrinterModule(
   try {
     // Dynamic require so packaged apps without optional binary gracefully fall back
     ptp = require('pdf-to-printer');
-  } catch {
+  } catch (err: any) {
+    console.warn('[print-engine] pdf-to-printer module unavailable:', err?.message || err);
     return null;
   }
 
@@ -199,7 +209,12 @@ async function tryPdfToPrinterModule(
     printOptions.sumatraPdfPath = unpackedSumatra;
   }
 
-  await ptp.print(options.readyPdfPath, printOptions);
+  await Promise.race([
+    ptp.print(options.readyPdfPath, printOptions),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('PDF_TO_PRINTER_TIMEOUT')), 60_000)
+    ),
+  ]);
   return {
     method: 'pdf-to-printer',
     engineBinary: unpackedSumatra || 'pdf-to-printer',
@@ -347,17 +362,22 @@ export async function executeWindowsSilentPrint(
       const timer = setTimeout(() => reject(new Error('DOCUMENT_RENDER_TIMEOUT')), 25_000);
       printWin!.webContents.once('did-finish-load', async () => {
         clearTimeout(timer);
-        await printWin!.webContents
-          .executeJavaScript(`
-            new Promise((res) => {
+        try {
+          await printWin!.webContents.executeJavaScript(`
+            new Promise((res, rej) => {
               const img = document.getElementById('print-img');
-              if (!img || (img.complete && img.naturalWidth > 0)) return res();
+              if (!img) return res();
+              if (img.complete) {
+                return img.naturalWidth > 0 ? res() : rej(new Error('IMAGE_RENDER_FAILED'));
+              }
               img.onload = () => res();
-              img.onerror = () => res();
+              img.onerror = () => rej(new Error('IMAGE_RENDER_FAILED'));
             })
-          `)
-          .catch(() => {});
-        setTimeout(resolve, 600);
+          `);
+          setTimeout(resolve, 600);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('IMAGE_RENDER_FAILED'));
+        }
       });
       printWin!.webContents.once('did-fail-load', (_e, code, desc) => {
         clearTimeout(timer);

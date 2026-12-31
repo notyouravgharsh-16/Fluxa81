@@ -41,7 +41,8 @@ fun PairingScreen(
     errorMessage: String? = null
 ) {
     var tokenInput by remember { mutableStateOf("") }
-    var backendUrlInput by remember { mutableStateOf("https://fluxa8.vercel.app") }
+    val backendUrlInputDefault = "https://fluxa16.vercel.app"
+    var backendUrlInput by remember { mutableStateOf(backendUrlInputDefault) }
     var showAdvanced by remember { mutableStateOf(false) }
 
     Box(
@@ -174,7 +175,7 @@ fun PairingScreen(
                             value = backendUrlInput,
                             onValueChange = { backendUrlInput = it },
                             modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("https://fluxa8.vercel.app", color = TextMuted) },
+                            placeholder = { Text("https://fluxa16.vercel.app", color = TextMuted) },
                             leadingIcon = {
                                 Icon(Icons.Default.Link, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp))
                             },

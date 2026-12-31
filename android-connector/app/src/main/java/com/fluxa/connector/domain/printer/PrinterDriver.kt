@@ -75,7 +75,10 @@ object PrinterDriver {
         if (source != DocumentFormat.PDF && "application/pdf" in capabilities.documentFormats) {
             return DriverPlan(capabilities.protocol, "application/pdf", true)
         }
+        if (capabilities.protocol == PrinterProtocol.IPP && "image/pwg-raster" in capabilities.documentFormats) {
+            return DriverPlan(PrinterProtocol.IPP, "image/pwg-raster", true)
+        }
         throw PrintPipelineException("PRINTER_DOCUMENT_FORMAT_UNSUPPORTED", "CAPABILITIES",
-            "Printer accepts ${capabilities.documentFormats.sorted().joinToString().ifBlank { "no advertised formats" }}; no installed automatic driver converts ${source.mimeType} to those formats. PCL/PostScript/PWG/URF-only devices require an additional driver.")
+            "Printer accepts ${capabilities.documentFormats.sorted().joinToString().ifBlank { "no advertised formats" }}; no installed automatic driver converts ${source.mimeType} to those formats. PCL/PostScript/PCLm/URF-only devices require an additional driver.")
     }
 }

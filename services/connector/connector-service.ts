@@ -117,7 +117,7 @@ function inferProtocolFromPrinter(printer?: {
 export function createConnectorService(overrides: Partial<ConnectorServiceDeps> = {}) {
   const deps: ConnectorServiceDeps = { ...defaultDeps, ...overrides };
 
-  async function buildConnectorJobPayload(job: any) {
+  async function buildConnectorJobPayload(job: any, options?: { baseUrl?: string }) {
     const orderedFiles = [...(job.files || [])].sort((a: any, b: any) => {
       const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0;
       const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -144,6 +144,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
       const url = await deps.createSignedFileUrl(file.storageKey, 3600, {
         fileId: file.id,
         jobId: job.id,
+        baseUrl: options?.baseUrl,
       });
 
       filesWithUrls.push({
@@ -258,7 +259,13 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
       include: { organization: true },
     });
 
-    if (!apiKey || (apiKey.expiresAt && apiKey.expiresAt < deps.now())) {
+    if (
+      !apiKey ||
+      !apiKey.organization ||
+      apiKey.organization.status !== "ACTIVE" ||
+      apiKey.organization.deletedAt !== null ||
+      (apiKey.expiresAt && apiKey.expiresAt < deps.now())
+    ) {
       return null;
     }
 
@@ -395,6 +402,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
           driver: p.capabilities?.protocol,
           supportedFileTypes: extractSupportedFileTypes(p),
           connectorId: connector.id,
+          reportedStatus: p.status,
         });
 
         const activeJobCount = await deps.prisma.printJob.count({
@@ -470,13 +478,22 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
       activeJobCount,
     });
 
-    return deps.updatePrinterTelemetry(printer.id, {
-      ...validated,
-      status: effectiveStatus,
+    return deps.prisma.printer.update({
+      where: { id: printer.id },
+      data: {
+        status: effectiveStatus as any,
+        ...(validated.health ? { health: validated.health as any } : {}),
+        ...(validated.inkLevel !== undefined ? { inkLevel: validated.inkLevel as any } : {}),
+        lastSeenAt: deps.now(),
+      },
     });
   }
 
-  async function getPendingJobsForPrinter(organizationId: string, macAddress: string) {
+  async function getPendingJobsForPrinter(
+    organizationId: string,
+    macAddress: string,
+    options?: { baseUrl?: string }
+  ) {
     const printer = await deps.prisma.printer.findUnique({
       where: {
         organizationId_macAddress: {
@@ -492,7 +509,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
       where: {
         organizationId,
         printerId: printer.id,
-        status: { in: ["RELEASED", "PRINTING"] },
+        status: { in: ["RELEASED", "WAITING_FOR_PRINTER"] },
       },
       include: { files: true, printer: true },
       orderBy: { createdAt: "asc" },
@@ -500,13 +517,17 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
 
     const results: any[] = [];
     for (const job of jobs) {
-      const built = await buildConnectorJobPayload(job);
+      const built = await buildConnectorJobPayload(job, options);
       if (built.eligible) results.push(built.payload);
     }
     return results;
   }
 
-  async function getPendingJobsForOrganization(organizationId: string, connectorId?: string) {
+  async function getPendingJobsForOrganization(
+    organizationId: string,
+    connectorId?: string,
+    options?: { baseUrl?: string }
+  ) {
     const now = deps.now();
 
     const jobs = await deps.prisma.printJob.findMany({
@@ -566,7 +587,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
 
     const eligibleJobs: any[] = [];
     for (const job of jobs) {
-      const built = await buildConnectorJobPayload(job);
+      const built = await buildConnectorJobPayload(job, options);
       if (built.eligible) {
         deps.logger.info("JOB_DISCOVERED", {
           jobId: job.id,
@@ -765,18 +786,19 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
       });
 
       return updatedJob;
-    });
+    }, { maxWait: 10_000, timeout: 20_000 });
   }
 
   async function claimPrintJob(
     organizationId: string,
     connectorId: string,
     jobId: string,
-    claimedPrinterId?: string
+    claimedPrinterId?: string,
+    options?: { baseUrl?: string }
   ) {
     const now = deps.now();
 
-    return deps.prisma.$transaction(async (tx: any) => {
+    const claimedRow = await deps.prisma.$transaction(async (tx: any) => {
       const job = await tx.printJob.findFirst({
         where: { id: jobId, organizationId },
         include: { printer: true, files: true },
@@ -905,8 +927,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
           fileCount: unchanged?.files?.length ?? 0,
         });
 
-        const built = await buildConnectorJobPayload(unchanged);
-        return built.eligible ? built.payload : unchanged;
+        return unchanged;
       }
 
       // Fresh claim or expired pre-submission lease takeover using atomic CAS updateMany.
@@ -984,9 +1005,12 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
         fileCount: updatedJob?.files?.length ?? 0,
       });
 
-      const built = await buildConnectorJobPayload(updatedJob);
-      return built.eligible ? built.payload : updatedJob;
-    });
+      return updatedJob;
+    }, { maxWait: 10_000, timeout: 20_000 });
+
+    // Build signed URLs and check MongoDB GridFS metadata OUTSIDE the Postgres transaction
+    const built = await buildConnectorJobPayload(claimedRow, options);
+    return built.eligible ? built.payload : claimedRow;
   }
 
   async function recordJobEvent(
@@ -1122,7 +1146,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
 
           await syncPrinterBusyStatus(tx, organizationId, job.printerId);
           return tx.printJob.findFirst({ where: { id: job.id } });
-        });
+        }, { maxWait: 10_000, timeout: 20_000 });
 
         if (updated) {
           deps.logger.warn("LEASE_EXPIRED_RECOVERED", {
@@ -1167,7 +1191,7 @@ export function createConnectorService(overrides: Partial<ConnectorServiceDeps> 
 
           await syncPrinterBusyStatus(tx, organizationId, job.printerId);
           return tx.printJob.findFirst({ where: { id: job.id } });
-        });
+        }, { maxWait: 10_000, timeout: 20_000 });
 
         if (updated) {
           deps.logger.warn("POST_SUBMISSION_JOB_STUCK", {

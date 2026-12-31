@@ -111,6 +111,110 @@ describe('Secure GridFS/backend downloader & binary signature validation', () =>
     });
     assert.equal(htmlRes.success, false);
     assert.equal(htmlRes.error, 'DOCUMENT_INVALID_CONTENT_TYPE');
+    assert.equal(htmlRes.httpStatus, 200);
+    assert.ok(htmlRes.bodySnippet?.includes('502 Bad Gateway'));
+  });
+
+  it('logs redacted diagnostics on non-2xx responses and HTML payloads without leaking query tokens', async () => {
+    const destPath = path.join(tmpRoot, 'job-diag', 'doc.pdf');
+    const capturedLogs: Array<{ msg: string; type: string; details?: Record<string, unknown> }> = [];
+
+    const nonOkRes = await downloadAndVerifyFile({
+      url: 'https://fluxa16.vercel.app/api/files/download?fileId=f99&signature=superSecretSig&token=tokXYZ',
+      destPath,
+      jobId: 'job-diag',
+      backendUrl: 'https://fluxa16.vercel.app',
+      apiKey: 'fluxa_0123456789abcdef',
+      connectorId: 'win-conn-1',
+      onLog: (msg, type, details) => capturedLogs.push({ msg, type, details }),
+      fetchImpl: async () =>
+        makeMockResponse(
+          Buffer.from('<html><body>Unauthorized FLX-TOK-SECRET123</body></html>'),
+          401,
+          { 'content-type': 'text/html; charset=utf-8' }
+        ),
+    });
+
+    assert.equal(nonOkRes.success, false);
+    assert.equal(nonOkRes.error, 'DOCUMENT_DOWNLOAD_HTTP_401');
+    assert.equal(nonOkRes.httpStatus, 401);
+    assert.equal(nonOkRes.url, 'https://fluxa16.vercel.app/api/files/download');
+    assert.equal(nonOkRes.bodySnippet?.includes('FLX-TOK-SECRET123'), false);
+
+    const errLog = capturedLogs.find((l) => l.type === 'error');
+    assert.ok(errLog);
+    assert.equal(errLog?.details?.httpStatus, 401);
+    assert.equal(errLog?.details?.contentType, 'text/html; charset=utf-8');
+    assert.equal(errLog?.details?.url, 'https://fluxa16.vercel.app/api/files/download');
+    assert.equal(String(errLog?.details?.url).includes('superSecretSig'), false);
+    assert.equal(String(errLog?.details?.url).includes('tokXYZ'), false);
+    assert.equal(String(errLog?.details?.bodySnippet).includes('FLX-TOK-SECRET123'), false);
+  });
+
+  it('attaches connector headers only on same-origin and strips them on cross-origin redirects', async () => {
+    const payload = Buffer.from('%PDF-1.7\nRedirected PDF');
+    const destPath = path.join(tmpRoot, 'job-redir', 'doc.pdf');
+    const seenRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    const res = await downloadAndVerifyFile({
+      url: 'https://fluxa16.vercel.app/api/files/download?fileId=f1',
+      destPath,
+      jobId: 'job-redir',
+      backendUrl: 'https://fluxa16.vercel.app',
+      apiKey: 'fluxa_0123456789abcdef',
+      connectorId: 'win-conn-1',
+      fetchImpl: async (input, init) => {
+        const reqUrl = String(input);
+        const hdrs = Object.fromEntries(
+          Object.entries((init?.headers as Record<string, string>) || {}).map(([k, v]) => [k.toLowerCase(), v])
+        );
+        seenRequests.push({ url: reqUrl, headers: hdrs });
+        if (seenRequests.length === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://storage.external.example/signed/doc.pdf?signature=sig123' },
+          });
+        }
+        return makeMockResponse(payload, 200, { 'content-type': 'application/pdf' });
+      },
+    });
+
+    assert.equal(res.success, true);
+    assert.equal(seenRequests.length, 2);
+    assert.equal(seenRequests[0].headers['x-api-key'], 'fluxa_0123456789abcdef');
+    assert.equal(seenRequests[0].headers['x-connector-id'], 'win-conn-1');
+    assert.equal(seenRequests[0].headers['x-terminal-id'], 'win-conn-1');
+    assert.equal(seenRequests[1].headers['x-api-key'], undefined);
+    assert.equal(seenRequests[1].headers['x-connector-id'], undefined);
+    assert.equal(seenRequests[1].headers['x-terminal-id'], undefined);
+  });
+
+  it('rewrites Vercel preview /api/files/download URLs to paired backend origin to avoid SSO login redirects', async () => {
+    const payload = Buffer.from('%PDF-1.7\nNormalized origin PDF');
+    const destPath = path.join(tmpRoot, 'job-norm', 'doc.pdf');
+    let requestedUrl = '';
+    let requestedApiKey: string | undefined;
+
+    const res = await downloadAndVerifyFile({
+      url: 'https://fluxa81-eyqcpmzig-fluxa10.vercel.app/api/files/download?key=abc&expires=999&signature=sig1',
+      destPath,
+      jobId: 'job-norm',
+      backendUrl: 'https://fluxa16.vercel.app',
+      apiKey: 'fluxa_0123456789abcdef',
+      connectorId: 'win-conn-1',
+      fetchImpl: async (input, init) => {
+        requestedUrl = String(input);
+        requestedApiKey = (init?.headers as Record<string, string>)?.['x-api-key'];
+        return makeMockResponse(payload, 200, { 'content-type': 'application/pdf' });
+      },
+    });
+
+    assert.equal(res.success, true);
+    assert.equal(
+      requestedUrl,
+      'https://fluxa16.vercel.app/api/files/download?key=abc&expires=999&signature=sig1'
+    );
+    assert.equal(requestedApiKey, 'fluxa_0123456789abcdef');
   });
 
   it('validates PDF, PNG, JPEG, and 12-byte WebP signatures correctly', async () => {
@@ -130,6 +234,13 @@ describe('Secure GridFS/backend downloader & binary signature validation', () =>
     const jpeg = path.join(tmpRoot, 'img.jpg');
     fs.writeFileSync(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]));
     assert.equal((await verifyBinarySignature(jpeg, 'image/jpeg')).success, true);
+
+    // Real-world case: JPEG bytes labeled as application/pdf in backend metadata
+    const mislabeledJpeg = path.join(tmpRoot, 'wa-photo.pdf');
+    fs.writeFileSync(mislabeledJpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46]));
+    const mismatchSig = await verifyBinarySignature(mislabeledJpeg, 'application/pdf');
+    assert.equal(mismatchSig.success, false);
+    assert.equal(mismatchSig.detectedMimeType, 'image/jpeg');
   });
 
   it('cleans up stale .tmp files and aged job directories', async () => {

@@ -62,7 +62,7 @@ class ConnectorViewModelTest {
         testScheduler.advanceUntilIdle()
         assertEquals(ConnectionStatus.UNPAIRED, viewModel.uiState.value.connectionStatus)
 
-        viewModel.pairWorkspace("FLX-TOK-8891-PRN", "https://fluxa8.vercel.app")
+        viewModel.pairWorkspace("FLX-TOK-8891-PRN", "https://fluxa16.vercel.app")
         testScheduler.advanceTimeBy(1500)
         testScheduler.advanceUntilIdle()
 
@@ -77,7 +77,7 @@ class ConnectorViewModelTest {
     fun `pairWorkspace with invalid short token shows error`() = runTest {
         viewModel.unpairWorkspace()
         testScheduler.advanceUntilIdle()
-        viewModel.pairWorkspace("bad", "https://fluxa8.vercel.app")
+        viewModel.pairWorkspace("bad", "https://fluxa16.vercel.app")
         testScheduler.advanceTimeBy(1500)
         testScheduler.advanceUntilIdle()
 

@@ -8,6 +8,8 @@ import { buildSumatraPrintArgs, resolveAsarUnpackedPath } from '../src/print-eng
 import {
   escapePsSingleQuote,
   isValidPageRange,
+  migrateLegacyBackendUrl,
+  redactUrlForLog,
   sanitizeLogMessage,
   sanitizePrinterUpdate,
   validateBackendUrl,
@@ -19,6 +21,7 @@ import {
   monitorPrintJob,
   parsePowerShellDate,
   parseWindowsPrintJobsJson,
+  parseWindowsPrintJobsJsonStrict,
   type PrintStatusResult,
   type SpoolerQueryResult,
 } from '../src/spooler';
@@ -38,6 +41,8 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
     assert.equal(classifySpoolerJobStatus('Spooling'), 'SPOOLING');
     assert.equal(classifySpoolerJobStatus('Printing'), 'PRINTING');
     assert.equal(classifySpoolerJobStatus('Printed, Retained'), 'PRINTED');
+    assert.equal(classifySpoolerJobStatus('Printed, Deleting'), 'PRINTED');
+    assert.throws(() => parseWindowsPrintJobsJsonStrict('{malformed json'));
     assert.equal(classifySpoolerJobStatus('Paused'), 'PAUSED');
     assert.equal(classifySpoolerJobStatus('PaperOut'), 'PAPER_OUT');
     assert.equal(classifySpoolerJobStatus('Paper Jam'), 'PAPER_JAM');
@@ -182,6 +187,10 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
       resolveAsarUnpackedPath('C:\\Program Files\\FLUXA\\resources\\app.asar\\node_modules\\pdf-to-printer\\dist\\SumatraPDF.exe'),
       'C:\\Program Files\\FLUXA\\resources\\app.asar.unpacked\\node_modules\\pdf-to-printer\\dist\\SumatraPDF.exe'
     );
+    assert.equal(
+      resolveAsarUnpackedPath('C:\\Program Files\\FLUXA\\resources\\app.asar'),
+      'C:\\Program Files\\FLUXA\\resources\\app.asar.unpacked'
+    );
 
     const args = buildSumatraPrintArgs({
       jobId: 'j1',
@@ -212,7 +221,14 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
     assert.equal(escapePsSingleQuote("Bob's Printer"), "Bob''s Printer");
     assert.equal(isValidPageRange('1-3, 5'), true);
     assert.equal(isValidPageRange('1-3; rm -rf'), false);
-    assert.equal(validateBackendUrl('https://fluxa8.vercel.app///'), 'https://fluxa8.vercel.app');
+    assert.equal(validateBackendUrl('https://fluxa16.vercel.app///'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://fluxa8.vercel.app'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://fluxa8.vercel.app/'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://custom.example.com'), 'https://custom.example.com');
+    assert.equal(
+      redactUrlForLog('https://fluxa16.vercel.app/api/files/download?fileId=1&signature=abc&key=k&token=t#frag'),
+      'https://fluxa16.vercel.app/api/files/download'
+    );
     assert.throws(() => validateBackendUrl('file:///etc/passwd'));
 
     const scrubbed = sanitizeLogMessage('GET https://x/f?token=abc&signature=xyz FLX-TOK-12345 Bearer secretJwt');

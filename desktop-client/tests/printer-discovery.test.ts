@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  buildGetPrinterPowerShellScript,
   buildStableHardwareKey,
   detectPrinterBrand,
   inferConnectionType,
@@ -8,8 +10,11 @@ import {
   mapWindowsPrinterStatus,
   mergeSystemPrinterLists,
   parseWindowsPrintersJson,
+  parseWindowsPrintersJsonStrict,
+  stripPowerShellClixml,
   toLogicalPrinter,
 } from '../src/printer-discovery';
+import { encodePsCommand } from '../src/security';
 
 describe('Windows printer discovery & mapping', () => {
   it('parses single-object and array PowerShell Get-Printer JSON output', () => {
@@ -107,5 +112,42 @@ describe('Windows printer discovery & mapping', () => {
     assert.equal(merged[0].supportsColor, false);
     assert.equal(merged[0].isDefault, true);
     assert.equal(merged[0].status, 'BUSY');
+  });
+
+  it('generates syntactically valid Get-Printer PowerShell script with ProgressPreference suppressed', () => {
+    const script = buildGetPrinterPowerShellScript();
+    assert.ok(script.includes("$ProgressPreference = 'SilentlyContinue'"));
+    assert.equal(/=\s*\[bool\]\(if\s*\(/.test(script), false);
+    assert.equal(/=\s*if\s*\(/.test(script), false);
+
+    if (process.platform === 'win32') {
+      const checkScript = `
+$raw = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encodePsCommand(script)}'))
+$tokens = $null
+$errors = $null
+[System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors) | Out-Null
+if ($errors.Count -gt 0) {
+  $errors | ForEach-Object { Write-Error $_.Message }
+  exit 1
+}
+Write-Output 'PARSE_OK'
+`;
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePsCommand(checkScript)],
+        { encoding: 'utf8' }
+      );
+      assert.equal(res.status, 0, `PowerShell parser errors: ${res.stderr}`);
+      assert.ok(res.stdout.includes('PARSE_OK'));
+    }
+  });
+
+  it('throws on malformed Get-Printer JSON and strips CLIXML progress noise from stderr', () => {
+    assert.throws(() => parseWindowsPrintersJsonStrict('{not valid json'));
+    assert.throws(() => parseWindowsPrintersJson('{not valid json'));
+    assert.equal(
+      stripPowerShellClixml('#< CLIXML\r\n<Objs Version="1.1.0.1"><Obj S="progress">Preparing modules for first use.</Obj></Objs>\r\nAccess denied'),
+      'Access denied'
+    );
   });
 });
