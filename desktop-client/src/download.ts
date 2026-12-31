@@ -97,38 +97,90 @@ export function sha256EqualConstantTime(aHex: string, bHex: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export async function detectBinaryMimeType(filePath: string): Promise<string | null> {
+  let handle: fsPromises.FileHandle | null = null;
+  try {
+    handle = await fsPromises.open(filePath, 'r');
+    const buffer = Buffer.alloc(12);
+    const { bytesRead } = await handle.read(buffer, 0, 12, 0);
+    if (bytesRead < 4) return null;
+
+    if (buffer.toString('utf8', 0, 4) === '%PDF') return 'application/pdf';
+    if (
+      bytesRead >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47 &&
+      buffer[4] === 0x0d &&
+      buffer[5] === 0x0a &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (
+      bytesRead >= 12 &&
+      buffer.toString('ascii', 0, 4) === 'RIFF' &&
+      buffer.toString('ascii', 8, 12) === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 export async function verifyBinarySignature(
   filePath: string,
   mimeType: string
-): Promise<{ success: boolean; reason?: string }> {
+): Promise<{ success: boolean; reason?: string; detectedMimeType?: string | null }> {
   let handle: fsPromises.FileHandle | null = null;
   try {
     handle = await fsPromises.open(filePath, 'r');
     // Read 12 bytes so RIFF....WEBP (bytes 8..12) is actually read!
     const buffer = Buffer.alloc(12);
     const { bytesRead } = await handle.read(buffer, 0, 12, 0);
-    if (bytesRead < 4) return { success: false, reason: 'FILE_TOO_SMALL' };
+    if (bytesRead < 4) return { success: false, reason: 'FILE_TOO_SMALL', detectedMimeType: null };
+
+    const detectedMimeType =
+      buffer.toString('utf8', 0, 4) === '%PDF'
+        ? 'application/pdf'
+        : bytesRead >= 8 &&
+            buffer[0] === 0x89 &&
+            buffer[1] === 0x50 &&
+            buffer[2] === 0x4e &&
+            buffer[3] === 0x47 &&
+            buffer[4] === 0x0d &&
+            buffer[5] === 0x0a &&
+            buffer[6] === 0x1a &&
+            buffer[7] === 0x0a
+          ? 'image/png'
+          : buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+            ? 'image/jpeg'
+            : bytesRead >= 12 &&
+                buffer.toString('ascii', 0, 4) === 'RIFF' &&
+                buffer.toString('ascii', 8, 12) === 'WEBP'
+              ? 'image/webp'
+              : null;
 
     const lowerMime = (mimeType || '').toLowerCase();
     const lowerPath = filePath.toLowerCase();
 
     if (lowerMime === 'application/pdf' || lowerPath.endsWith('.pdf')) {
-      const isPdf = buffer.toString('utf8', 0, 4) === '%PDF';
-      return isPdf ? { success: true } : { success: false, reason: 'INVALID_PDF_SIGNATURE' };
+      return detectedMimeType === 'application/pdf'
+        ? { success: true, detectedMimeType }
+        : { success: false, reason: 'INVALID_PDF_SIGNATURE', detectedMimeType };
     }
 
     if (lowerMime === 'image/png' || lowerPath.endsWith('.png')) {
-      const isPng =
-        bytesRead >= 8 &&
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47 &&
-        buffer[4] === 0x0d &&
-        buffer[5] === 0x0a &&
-        buffer[6] === 0x1a &&
-        buffer[7] === 0x0a;
-      return isPng ? { success: true } : { success: false, reason: 'INVALID_PNG_SIGNATURE' };
+      return detectedMimeType === 'image/png'
+        ? { success: true, detectedMimeType }
+        : { success: false, reason: 'INVALID_PNG_SIGNATURE', detectedMimeType };
     }
 
     if (
@@ -137,19 +189,18 @@ export async function verifyBinarySignature(
       lowerPath.endsWith('.jpg') ||
       lowerPath.endsWith('.jpeg')
     ) {
-      const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-      return isJpeg ? { success: true } : { success: false, reason: 'INVALID_JPEG_SIGNATURE' };
+      return detectedMimeType === 'image/jpeg'
+        ? { success: true, detectedMimeType }
+        : { success: false, reason: 'INVALID_JPEG_SIGNATURE', detectedMimeType };
     }
 
     if (lowerMime === 'image/webp' || lowerPath.endsWith('.webp')) {
-      const isWebp =
-        bytesRead >= 12 &&
-        buffer.toString('ascii', 0, 4) === 'RIFF' &&
-        buffer.toString('ascii', 8, 12) === 'WEBP';
-      return isWebp ? { success: true } : { success: false, reason: 'INVALID_WEBP_SIGNATURE' };
+      return detectedMimeType === 'image/webp'
+        ? { success: true, detectedMimeType }
+        : { success: false, reason: 'INVALID_WEBP_SIGNATURE', detectedMimeType };
     }
 
-    return { success: true };
+    return { success: true, detectedMimeType };
   } catch (err: any) {
     return { success: false, reason: `READ_ERROR: ${err?.message || String(err)}` };
   } finally {

@@ -789,11 +789,23 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
       tempFiles.push(rawPath);
 
       const sig = await verifyBinarySignature(rawPath, file.mimeType);
+      let effectiveMimeType = file.mimeType;
       if (!sig.success) {
-        throw new Error(`DOCUMENT_VALIDATION_FAILED: ${sig.reason || 'invalid signature'}`);
+        if (sig.detectedMimeType) {
+          addLog(
+            `MIME_MISMATCH_AUTODETECTED: File declared as ${file.mimeType} but magic bytes are ${sig.detectedMimeType}; using detected format.`,
+            'warn',
+            'Downloader',
+            'Warning',
+            { jobId: job.id, fileId: file.id, declaredMimeType: file.mimeType, detectedMimeType: sig.detectedMimeType }
+          );
+          effectiveMimeType = sig.detectedMimeType;
+        } else {
+          throw new Error(`DOCUMENT_VALIDATION_FAILED: ${sig.reason || 'invalid signature'}`);
+        }
       }
 
-      const norm = await normalizeDocument(rawPath, job.id, file.id, file.mimeType, jobTempDir, {
+      const norm = await normalizeDocument(rawPath, job.id, file.id, effectiveMimeType, jobTempDir, {
         paperSize: job.paperSize,
         orientation: job.orientation || 'PORTRAIT',
         fileIndex: file.fileIndex,
@@ -809,7 +821,7 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
         fileId: file.id,
         fileIndex: file.fileIndex,
         fileName: file.fileName,
-        mimeType: file.mimeType,
+        mimeType: effectiveMimeType,
         expectedSha256: file.checksumSha256,
         calculatedSha256: dlResult.sha256,
         rawPath,

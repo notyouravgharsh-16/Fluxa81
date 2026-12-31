@@ -234,6 +234,13 @@ describe('Secure GridFS/backend downloader & binary signature validation', () =>
     const jpeg = path.join(tmpRoot, 'img.jpg');
     fs.writeFileSync(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]));
     assert.equal((await verifyBinarySignature(jpeg, 'image/jpeg')).success, true);
+
+    // Real-world case: JPEG bytes labeled as application/pdf in backend metadata
+    const mislabeledJpeg = path.join(tmpRoot, 'wa-photo.pdf');
+    fs.writeFileSync(mislabeledJpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46]));
+    const mismatchSig = await verifyBinarySignature(mislabeledJpeg, 'application/pdf');
+    assert.equal(mismatchSig.success, false);
+    assert.equal(mismatchSig.detectedMimeType, 'image/jpeg');
   });
 
   it('cleans up stale .tmp files and aged job directories', async () => {
