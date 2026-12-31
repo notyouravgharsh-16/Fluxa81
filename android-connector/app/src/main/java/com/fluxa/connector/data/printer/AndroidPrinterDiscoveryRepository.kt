@@ -26,6 +26,8 @@ import com.fluxa.connector.domain.printer.PrinterCapabilities
 import com.fluxa.connector.domain.printer.PrinterDiscoveryRepository
 import com.fluxa.connector.domain.printer.PrinterProtocol
 import com.fluxa.connector.util.DiagnosticLogger
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -173,14 +175,27 @@ class AndroidPrinterDiscoveryRepository(
     private val context: Context? = null
 ) : PrinterDiscoveryRepository {
 
+    private data class ManualPrinterEntry(
+        val id: String,
+        val host: String,
+        val protocol: String,
+        val port: Int,
+        val displayName: String? = null
+    )
+
+    private val gson = Gson()
     private val _discoveredPrinters = MutableStateFlow<List<PrinterDeviceItem>>(emptyList())
     override val discoveredPrinters: Flow<List<PrinterDeviceItem>> = _discoveredPrinters.asStateFlow()
 
     private val _defaultPrinter = MutableStateFlow<PrinterDeviceItem?>(null)
     override val defaultPrinter: Flow<PrinterDeviceItem?> = _defaultPrinter.asStateFlow()
 
+    private val _discoveryWarning = MutableStateFlow<String?>(null)
+    override val discoveryWarning: Flow<String?> = _discoveryWarning.asStateFlow()
+
     private val nsdManager = context?.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val discoveredMap = ConcurrentHashMap<String, PrinterDeviceItem>()
+    private val manualPrinters = ConcurrentHashMap<String, ManualPrinterEntry>()
     private val permissionRequested = ConcurrentHashMap.newKeySet<String>()
     private val scanMutex = Mutex()
     private val resolveMutex = Mutex()
@@ -210,28 +225,157 @@ class AndroidPrinterDiscoveryRepository(
     }
 
     init {
+        loadManualPrinters()
         context?.let { ctx ->
             val filter = IntentFilter().apply {
                 addAction(usbPermissionAction(ctx))
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
-            runCatching {
+            try {
                 ContextCompat.registerReceiver(
                     ctx,
                     usbEventReceiver,
                     filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
+            } catch (e: Exception) {
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.ERROR,
+                    component = "PrinterDiscovery",
+                    event = "USB_RECEIVER_REGISTER_FAILED",
+                    errorCategory = "USB_DISCOVERY",
+                    failureReason = "${e.javaClass.simpleName}: ${e.message}",
+                    details = "Failed to register USB hardware BroadcastReceiver"
+                )
+                _discoveryWarning.value = "USB printer hot-plug detection unavailable: ${e.message ?: e.javaClass.simpleName}"
             }
         }
     }
 
     fun unregisterReceivers() {
         context?.let { ctx ->
-            runCatching { ctx.unregisterReceiver(usbEventReceiver) }
+            try {
+                ctx.unregisterReceiver(usbEventReceiver)
+            } catch (e: Exception) {
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.WARN,
+                    component = "PrinterDiscovery",
+                    event = "USB_RECEIVER_UNREGISTER_FAILED",
+                    details = "${e.javaClass.simpleName}: ${e.message}"
+                )
+            }
         }
         discoveryScope.cancel()
+    }
+
+    private fun loadManualPrinters() {
+        val raw = profiles?.getString(KEY_MANUAL_PRINTERS, null) ?: return
+        try {
+            val type = object : TypeToken<List<ManualPrinterEntry>>() {}.type
+            val list: List<ManualPrinterEntry> = gson.fromJson(raw, type) ?: emptyList()
+            for (entry in list) {
+                manualPrinters[entry.id] = entry
+                val protocol = PrinterProtocol.entries.firstOrNull { it.name == entry.protocol } ?: PrinterProtocol.RAW_PDF
+                val device = buildManualPrinterDevice(
+                    id = entry.id,
+                    host = entry.host,
+                    protocol = protocol,
+                    port = entry.port,
+                    displayName = entry.displayName,
+                    reachable = false,
+                    ippProbe = null,
+                    initialRestore = true
+                )
+                addOrUpdateDevice(device)
+            }
+        } catch (e: Exception) {
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.ERROR,
+                component = "PrinterDiscovery",
+                event = "MANUAL_PRINTERS_LOAD_FAILED",
+                errorCategory = "STORAGE",
+                failureReason = "${e.javaClass.simpleName}: ${e.message}",
+                details = "Failed to parse persisted manual printers"
+            )
+            _discoveryWarning.value = "Failed to load saved manual printers: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private fun saveManualPrinters() {
+        try {
+            val json = gson.toJson(manualPrinters.values.sortedBy { it.id })
+            profiles?.edit()?.putString(KEY_MANUAL_PRINTERS, json)?.apply()
+        } catch (e: Exception) {
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.ERROR,
+                component = "PrinterDiscovery",
+                event = "MANUAL_PRINTERS_SAVE_FAILED",
+                errorCategory = "STORAGE",
+                failureReason = "${e.javaClass.simpleName}: ${e.message}"
+            )
+        }
+    }
+
+    private fun buildManualPrinterDevice(
+        id: String,
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String?,
+        reachable: Boolean,
+        ippProbe: Pair<String, PrinterCapabilities>?,
+        initialRestore: Boolean = false
+    ): PrinterDeviceItem {
+        val caps = ippProbe?.second
+        val probedName = caps?.makeAndModel?.takeIf { it.isNotBlank() }
+        val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: probedName?.let { "$it ($host)" }
+            ?: if (protocol == PrinterProtocol.IPP) "IPP Printer ($host:$port)" else "RAW Printer ($host:$port)"
+        val resolvedStatus = when {
+            initialRestore -> PrinterStatus.ONLINE
+            !reachable -> PrinterStatus.OFFLINE
+            protocol == PrinterProtocol.IPP && (caps?.isAcceptingJobs == false || caps?.printerState == 5) -> PrinterStatus.OFFLINE
+            protocol == PrinterProtocol.IPP && caps?.printerState == 4 -> PrinterStatus.BUSY
+            else -> PrinterStatus.ONLINE
+        }
+        val formats = when {
+            protocol == PrinterProtocol.IPP -> caps?.documentFormats.orEmpty()
+            protocol == PrinterProtocol.RAW_PDF -> setOf("application/pdf")
+            else -> emptySet()
+        }
+        val resourcePath = if (protocol == PrinterProtocol.IPP) (ippProbe?.first ?: "/ipp/print") else ""
+        val readinessReason = when {
+            !initialRestore && !reachable -> "Unreachable on $host:$port (check Wi-Fi, IP, and port)"
+            protocol == PrinterProtocol.IPP && caps?.printerStateReasons?.isNotEmpty() == true ->
+                caps.printerStateReasons.joinToString()
+            else -> null
+        }
+        return PrinterDeviceItem(
+            id = id,
+            name = resolvedName,
+            brand = BluetoothPrinterFilter.detectBrand(probedName ?: resolvedName),
+            model = probedName ?: if (protocol == PrinterProtocol.IPP) "Manual IPP Printer" else "Manual RAW TCP ($port)",
+            connectionType = PrinterConnectionType.NETWORK_IP,
+            protocol = protocol,
+            documentFormats = formats,
+            secure = (port == 443),
+            status = resolvedStatus,
+            ipAddress = host,
+            port = port,
+            resourcePath = resourcePath,
+            macAddress = "$host:$port",
+            isDefault = false,
+            paperLevelPercent = if (resolvedStatus == PrinterStatus.OFFLINE) 0 else 100,
+            healthPercent = if (resolvedStatus == PrinterStatus.OFFLINE) 20 else 100,
+            readinessReason = readinessReason,
+            capabilities = caps,
+            isManual = true
+        )
+    }
+
+    private fun hasManualPrinterForEndpoint(host: String, port: Int): Boolean {
+        return manualPrinters.values.any { it.host.equals(host, ignoreCase = true) && it.port == port }
     }
 
     private fun usbPermissionAction(ctx: Context) = "${ctx.packageName}.USB_PERMISSION"
@@ -309,6 +453,14 @@ class AndroidPrinterDiscoveryRepository(
                 suspendCancellableCoroutine { continuation ->
                     nsd.resolveService(service, object : NsdManager.ResolveListener {
                         override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                            DiagnosticLogger.log(
+                                level = DiagnosticLogger.Level.WARN,
+                                component = "PrinterDiscovery",
+                                event = "NSD_RESOLVE_FAILED",
+                                errorCategory = "MDNS_DISCOVERY",
+                                failureReason = "NsdManager errorCode=$errorCode",
+                                details = "service=${serviceInfo.serviceName} type=${serviceInfo.serviceType}"
+                            )
                             if (continuation.isActive) continuation.resume(null)
                         }
 
@@ -361,48 +513,15 @@ class AndroidPrinterDiscoveryRepository(
         addOrUpdateDevice(device)
     }
 
-    internal fun getLocalIpAddress(context: Context): String? {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val activeNetwork = cm?.activeNetwork
-        val linkProperties = cm?.getLinkProperties(activeNetwork)
-        val linkAddresses = linkProperties?.linkAddresses.orEmpty()
+    internal fun getLocalIpAddress(context: Context): String? = resolveLocalIpAddress(context)
 
-        val ipFromLink = linkAddresses
-            .map { it.address }
-            .filterIsInstance<Inet4Address>()
-            .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
-            ?.hostAddress
-            ?: linkAddresses
-                .map { it.address }
-                .filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isLoopbackAddress }
-                ?.hostAddress
-
-        if (!ipFromLink.isNullOrBlank()) return ipFromLink
-
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        @Suppress("DEPRECATION")
-        val ipInt = wm?.connectionInfo?.ipAddress ?: 0
-        if (ipInt != 0) {
-            return String.format(
-                Locale.US,
-                "%d.%d.%d.%d",
-                ipInt and 0xff,
-                ipInt shr 8 and 0xff,
-                ipInt shr 16 and 0xff,
-                ipInt shr 24 and 0xff
-            )
-        }
-        return null
-    }
-
-    internal fun checkTcpPort(host: String, port: Int): Boolean {
+    internal fun checkTcpPort(host: String, port: Int, timeoutMs: Int = 250): Boolean {
         return try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), 250)
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
                 true
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
@@ -449,13 +568,38 @@ class AndroidPrinterDiscoveryRepository(
                         val bytes = response.body?.bytes() ?: byteArrayOf()
                         val caps = try {
                             IppCapabilities.parse(bytes)
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            DiagnosticLogger.log(
+                                level = DiagnosticLogger.Level.WARN,
+                                component = "PrinterDiscovery",
+                                event = "IPP_CAPABILITIES_PARSE_FAILED",
+                                errorCategory = "IPP_PROBE",
+                                failureReason = "${e.javaClass.simpleName}: ${e.message}",
+                                details = "host=$targetHost port=$port path=$path bytes=${bytes.size}"
+                            )
                             PrinterCapabilities(protocol = PrinterProtocol.IPP, documentFormats = emptySet())
                         }
                         return Pair(path, caps)
+                    } else if (response.code != 404) {
+                        DiagnosticLogger.log(
+                            level = DiagnosticLogger.Level.WARN,
+                            component = "PrinterDiscovery",
+                            event = "IPP_PROBE_UNEXPECTED_RESPONSE",
+                            errorCategory = "IPP_PROBE",
+                            details = "host=$targetHost port=$port path=$path http=${response.code} contentType=${ct ?: "none"}"
+                        )
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.WARN,
+                    component = "PrinterDiscovery",
+                    event = "IPP_PROBE_FAILED",
+                    errorCategory = "IPP_PROBE",
+                    failureReason = "${e.javaClass.simpleName}: ${e.message}",
+                    details = "host=$targetHost port=$port path=$path scheme=$httpScheme"
+                )
+            }
         }
         return null
     }
@@ -475,7 +619,7 @@ class AndroidPrinterDiscoveryRepository(
                 val is631Open = semaphore.withPermit { checkTcpPort(targetHost, 631) }
                 val is9100Open = semaphore.withPermit { checkTcpPort(targetHost, 9100) }
 
-                if (is631Open) {
+                if (is631Open && !hasManualPrinterForEndpoint(targetHost, 631)) {
                     val id631 = "net_${targetHost}_631"
                     val existing = discoveredMap[id631]
                     if (existing == null || existing.name.startsWith("IPP Printer (") || existing.name.startsWith("RAW Printer (") || existing.name.startsWith("Network Device (")) {
@@ -511,7 +655,7 @@ class AndroidPrinterDiscoveryRepository(
                                 capabilities = caps
                             )
                             addOrUpdateDevice(device)
-                        } else if (is9100Open) {
+                        } else if (is9100Open && !hasManualPrinterForEndpoint(targetHost, 9100)) {
                             // Port 631 is open but does NOT speak IPP, while port 9100 is open -> register as RAW (needs driver confirmation)
                             val id9100 = "net_${targetHost}_9100"
                             val device = PrinterDeviceItem(
@@ -558,7 +702,7 @@ class AndroidPrinterDiscoveryRepository(
                             addOrUpdateDevice(device)
                         }
                     }
-                } else if (is9100Open) {
+                } else if (is9100Open && !hasManualPrinterForEndpoint(targetHost, 9100)) {
                     val id9100 = "net_${targetHost}_9100"
                     val existing = discoveredMap[id9100]
                     if (existing == null || existing.name.startsWith("RAW Printer (") || existing.name.startsWith("IPP Printer (")) {
@@ -588,18 +732,88 @@ class AndroidPrinterDiscoveryRepository(
         sweepJobs.awaitAll()
     }
 
-    private suspend fun scanNetworkPrinters(context: Context) {
+    private suspend fun scanNetworkPrinters(context: Context): List<String> {
+        val warnings = mutableListOf<String>()
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            val hasNearby = ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasNearby) {
+                val msg = "Nearby Wi-Fi Devices permission is required for mDNS printer discovery. Grant it or use Manual IP."
+                warnings.add(msg)
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.WARN,
+                    component = "PrinterDiscovery",
+                    event = "MISSING_NEARBY_WIFI_PERMISSION",
+                    errorCategory = "PERMISSION",
+                    failureReason = msg
+                )
+            }
+        } else {
+            val hasLocation = ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasLocation) {
+                val msg = "Location permission is required for Wi-Fi/mDNS printer discovery on Android 12 and below."
+                warnings.add(msg)
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.WARN,
+                    component = "PrinterDiscovery",
+                    event = "MISSING_LOCATION_PERMISSION",
+                    errorCategory = "PERMISSION",
+                    failureReason = msg
+                )
+            }
+        }
+
+        val localIp = getLocalIpAddress(context)
+        if (localIp.isNullOrBlank()) {
+            val msg = "Wi-Fi / local network unavailable. Connect to the printer's Wi-Fi or add a printer by Manual IP."
+            warnings.add(msg)
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.WARN,
+                component = "PrinterDiscovery",
+                event = "WIFI_UNAVAILABLE",
+                errorCategory = "NETWORK",
+                failureReason = msg
+            )
+            return warnings
+        }
+
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val multicastLock = try {
-            wifiManager?.createMulticastLock("fluxa8_mdns_lock")?.apply {
+            wifiManager?.createMulticastLock("fluxa_mdns_lock")?.apply {
                 setReferenceCounted(true)
                 acquire()
             }
         } catch (e: Exception) {
+            val msg = "Could not acquire Wi-Fi multicast lock for mDNS discovery: ${e.message ?: e.javaClass.simpleName}"
+            warnings.add(msg)
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.WARN,
+                component = "PrinterDiscovery",
+                event = "MULTICAST_LOCK_FAILED",
+                errorCategory = "MDNS_DISCOVERY",
+                failureReason = "${e.javaClass.simpleName}: ${e.message}"
+            )
             null
         }
 
         val nsd = nsdManager
+        if (nsd == null) {
+            val msg = "Android NsdManager service unavailable; falling back to TCP subnet scan."
+            warnings.add(msg)
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.WARN,
+                component = "PrinterDiscovery",
+                event = "NSD_SERVICE_UNAVAILABLE",
+                errorCategory = "MDNS_DISCOVERY",
+                failureReason = msg
+            )
+        }
         val serviceTypes = listOf("_ipp._tcp", "_ipps._tcp", "_pdl-datastream._tcp")
         val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
 
@@ -610,7 +824,15 @@ class AndroidPrinterDiscoveryRepository(
                 if (nsd != null) {
                     for (type in serviceTypes) {
                         val listener = object : NsdManager.DiscoveryListener {
-                            override fun onDiscoveryStarted(regType: String) {}
+                            override fun onDiscoveryStarted(regType: String) {
+                                DiagnosticLogger.log(
+                                    level = DiagnosticLogger.Level.INFO,
+                                    component = "PrinterDiscovery",
+                                    event = "NSD_DISCOVERY_STARTED",
+                                    details = "type=$regType"
+                                )
+                            }
+
                             override fun onServiceFound(service: NsdServiceInfo) {
                                 val job = launch(Dispatchers.IO) {
                                     val resolved = resolveNsdService(service)
@@ -623,7 +845,9 @@ class AndroidPrinterDiscoveryRepository(
                             }
 
                             override fun onServiceLost(service: NsdServiceInfo) {
-                                val idToRemove = discoveredMap.entries.find { it.value.name == service.serviceName }?.key
+                                val idToRemove = discoveredMap.entries.find {
+                                    !it.value.isManual && it.value.name == service.serviceName
+                                }?.key
                                 if (idToRemove != null) {
                                     discoveredMap.remove(idToRemove)
                                     publishDevices()
@@ -631,14 +855,43 @@ class AndroidPrinterDiscoveryRepository(
                             }
 
                             override fun onDiscoveryStopped(serviceType: String) {}
-                            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-                            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+
+                            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                                val msg = "mDNS discovery failed for $serviceType (code $errorCode)"
+                                synchronized(warnings) { warnings.add(msg) }
+                                DiagnosticLogger.log(
+                                    level = DiagnosticLogger.Level.WARN,
+                                    component = "PrinterDiscovery",
+                                    event = "NSD_START_DISCOVERY_FAILED",
+                                    errorCategory = "MDNS_DISCOVERY",
+                                    failureReason = msg
+                                )
+                            }
+
+                            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                                DiagnosticLogger.log(
+                                    level = DiagnosticLogger.Level.WARN,
+                                    component = "PrinterDiscovery",
+                                    event = "NSD_STOP_DISCOVERY_FAILED",
+                                    errorCategory = "MDNS_DISCOVERY",
+                                    failureReason = "type=$serviceType errorCode=$errorCode"
+                                )
+                            }
                         }
                         try {
                             nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
                             activeListeners.add(listener)
                         } catch (e: Exception) {
-                            // Ignore if discovery fails to start for a specific service type
+                            val msg = "Failed to start mDNS scan for $type: ${e.message ?: e.javaClass.simpleName}"
+                            synchronized(warnings) { warnings.add(msg) }
+                            DiagnosticLogger.log(
+                                level = DiagnosticLogger.Level.WARN,
+                                component = "PrinterDiscovery",
+                                event = "NSD_DISCOVER_EXCEPTION",
+                                errorCategory = "MDNS_DISCOVERY",
+                                failureReason = "${e.javaClass.simpleName}: ${e.message}",
+                                details = "type=$type"
+                            )
                         }
                     }
                 }
@@ -661,7 +914,13 @@ class AndroidPrinterDiscoveryRepository(
                 try {
                     nsd?.stopServiceDiscovery(listener)
                 } catch (e: Exception) {
-                    // Ignore failure to stop
+                    DiagnosticLogger.log(
+                        level = DiagnosticLogger.Level.WARN,
+                        component = "PrinterDiscovery",
+                        event = "NSD_STOP_EXCEPTION",
+                        errorCategory = "MDNS_DISCOVERY",
+                        failureReason = "${e.javaClass.simpleName}: ${e.message}"
+                    )
                 }
             }
             try {
@@ -669,9 +928,38 @@ class AndroidPrinterDiscoveryRepository(
                     multicastLock.release()
                 }
             } catch (e: Exception) {
-                // Ignore failure to release
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.WARN,
+                    component = "PrinterDiscovery",
+                    event = "MULTICAST_LOCK_RELEASE_FAILED",
+                    errorCategory = "MDNS_DISCOVERY",
+                    failureReason = "${e.javaClass.simpleName}: ${e.message}"
+                )
             }
         }
+
+        // Refresh reachability of persisted manual printers without overwriting user edits
+        for (entry in manualPrinters.values) {
+            val reachable = checkTcpPort(entry.host, entry.port, timeoutMs = 800)
+            val proto = PrinterProtocol.entries.firstOrNull { it.name == entry.protocol } ?: PrinterProtocol.RAW_PDF
+            val ippProbe = if (reachable && proto == PrinterProtocol.IPP) {
+                probeIppDetails(entry.host, entry.port, timeoutMs = 1500, useTls = (entry.port == 443))
+            } else {
+                null
+            }
+            val updated = buildManualPrinterDevice(
+                id = entry.id,
+                host = entry.host,
+                protocol = proto,
+                port = entry.port,
+                displayName = entry.displayName,
+                reachable = reachable,
+                ippProbe = ippProbe
+            )
+            addOrUpdateDevice(updated)
+        }
+
+        return warnings
     }
 
     private fun scanUsbPrinters(ctx: Context) {
@@ -796,17 +1084,127 @@ class AndroidPrinterDiscoveryRepository(
                             }
                         }
                     } catch (e: SecurityException) {
-                        // Permission not granted or revoked
+                        DiagnosticLogger.log(
+                            level = DiagnosticLogger.Level.WARN,
+                            component = "PrinterDiscovery",
+                            event = "BLUETOOTH_PERMISSION_DENIED",
+                            errorCategory = "PERMISSION",
+                            failureReason = "${e.javaClass.simpleName}: ${e.message}"
+                        )
+                        _discoveryWarning.value = "Bluetooth permission missing or revoked; grant Nearby Devices permission."
                     }
                 }
             }
             publishDevices()
 
             // 3. Scan Network Printers via dual-strategy (mDNS + TCP Port Sweep)
-            scanNetworkPrinters(context)
+            val networkWarnings = scanNetworkPrinters(context)
+            _discoveryWarning.value = networkWarnings.distinct().takeIf { it.isNotEmpty() }?.joinToString(" • ")
 
             Result.success(_discoveredPrinters.value)
         }
+    }
+
+    override suspend fun addOrUpdateManualPrinter(
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String?,
+        existingId: String?
+    ): Result<PrinterDeviceItem> = withContext(Dispatchers.IO) {
+        val cleanHost = host.trim()
+            .removePrefix("http://")
+            .removePrefix("https://")
+            .removePrefix("ipp://")
+            .removePrefix("ipps://")
+            .substringBefore('/')
+            .trim()
+        if (cleanHost.isEmpty() || cleanHost.any { it.isWhitespace() }) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a valid IP address or hostname (e.g., 192.168.1.50)."))
+        }
+        if (port !in 1..65535) {
+            return@withContext Result.failure(IllegalArgumentException("Port must be between 1 and 65535."))
+        }
+        val effectiveProtocol = if (protocol == PrinterProtocol.IPP) PrinterProtocol.IPP else PrinterProtocol.RAW_PDF
+        val normalizedId = "manual_${cleanHost.lowercase(Locale.ROOT).replace(':', '_')}_$port"
+
+        val reachable = checkTcpPort(cleanHost, port, timeoutMs = 1500)
+        val ippProbe = if (reachable && effectiveProtocol == PrinterProtocol.IPP) {
+            probeIppDetails(cleanHost, port, timeoutMs = 2000, useTls = (port == 443))
+        } else {
+            null
+        }
+
+        if (!reachable) {
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.WARN,
+                component = "PrinterDiscovery",
+                event = "MANUAL_PRINTER_UNREACHABLE",
+                errorCategory = "NETWORK",
+                details = "host=$cleanHost port=$port protocol=${effectiveProtocol.name}"
+            )
+        } else {
+            DiagnosticLogger.log(
+                level = DiagnosticLogger.Level.INFO,
+                component = "PrinterDiscovery",
+                event = "MANUAL_PRINTER_PROBED",
+                details = "host=$cleanHost port=$port protocol=${effectiveProtocol.name} ippOk=${ippProbe != null}"
+            )
+        }
+
+        val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+        if (!existingId.isNullOrBlank() && existingId != normalizedId) {
+            manualPrinters.remove(existingId)
+            discoveredMap.remove(existingId)
+        }
+
+        val entry = ManualPrinterEntry(
+            id = normalizedId,
+            host = cleanHost,
+            protocol = effectiveProtocol.name,
+            port = port,
+            displayName = cleanName
+        )
+        manualPrinters[normalizedId] = entry
+        saveManualPrinters()
+
+        // Remove any auto-discovered duplicate at same IP+port so manual entry is authoritative
+        discoveredMap.keys.removeAll { key ->
+            key != normalizedId && key == "net_${cleanHost}_$port"
+        }
+
+        val device = buildManualPrinterDevice(
+            id = normalizedId,
+            host = cleanHost,
+            protocol = effectiveProtocol,
+            port = port,
+            displayName = cleanName,
+            reachable = reachable,
+            ippProbe = ippProbe
+        )
+        addOrUpdateDevice(device)
+        Result.success(discoveredMap[normalizedId] ?: device)
+    }
+
+    override suspend fun removeManualPrinter(printerId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val removedEntry = manualPrinters.remove(printerId)
+        val removedDevice = discoveredMap.remove(printerId)
+        if (removedEntry == null && removedDevice == null) {
+            return@withContext Result.failure(IllegalArgumentException("Manual printer not found."))
+        }
+        saveManualPrinters()
+        if (removedDevice != null && profileKey(removedDevice) == selectedKey) {
+            selectedKey = null
+            profiles?.edit()?.remove("default")?.apply()
+        }
+        publishDevices()
+        DiagnosticLogger.log(
+            level = DiagnosticLogger.Level.INFO,
+            component = "PrinterDiscovery",
+            event = "MANUAL_PRINTER_REMOVED",
+            printerId = printerId
+        )
+        Result.success(Unit)
     }
 
     override suspend fun setDefaultPrinter(printerId: String): Result<Unit> {
@@ -864,6 +1262,45 @@ class AndroidPrinterDiscoveryRepository(
                 val ok = checkTcpPort(ip, port)
                 Result.success(if (ok) PrinterStatus.ONLINE else PrinterStatus.OFFLINE)
             }
+        }
+    }
+
+    companion object {
+        private const val KEY_MANUAL_PRINTERS = "manual_printers"
+
+        fun resolveLocalIpAddress(context: Context): String? {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val activeNetwork = cm?.activeNetwork
+            val linkProperties = cm?.getLinkProperties(activeNetwork)
+            val linkAddresses = linkProperties?.linkAddresses.orEmpty()
+
+            val ipFromLink = linkAddresses
+                .map { it.address }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+                ?.hostAddress
+                ?: linkAddresses
+                    .map { it.address }
+                    .filterIsInstance<Inet4Address>()
+                    .firstOrNull { !it.isLoopbackAddress }
+                    ?.hostAddress
+
+            if (!ipFromLink.isNullOrBlank()) return ipFromLink
+
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+            if (ipInt != 0) {
+                return String.format(
+                    Locale.US,
+                    "%d.%d.%d.%d",
+                    ipInt and 0xff,
+                    ipInt shr 8 and 0xff,
+                    ipInt shr 16 and 0xff,
+                    ipInt shr 24 and 0xff
+                )
+            }
+            return null
         }
     }
 }

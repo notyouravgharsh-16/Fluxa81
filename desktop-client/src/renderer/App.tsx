@@ -63,7 +63,9 @@ export default function App() {
   // Workspace states
   const [workspaceConfig, setWorkspaceConfig] = useState<any>(null);
   const [tokenInput, setTokenInput] = useState('');
-  const [backendUrlInput, setBackendUrlInput] = useState((import.meta as any).env?.VITE_FLUXA_API_URL || 'https://fluxa8.vercel.app');
+  const [backendUrlInput, setBackendUrlInput] = useState(
+    (import.meta as any).env?.VITE_FLUXA_API_URL || (import.meta as any).env?.FLUXA_API_URL || 'https://fluxa16.vercel.app'
+  );
   const [isPairing, setIsPairing] = useState(false);
   const [pairingError, setPairingError] = useState('');
   const [showToken, setShowToken] = useState(false);
@@ -98,6 +100,9 @@ export default function App() {
         setAnalytics(state.analytics || {});
         setLogs(state.logs || []);
         setWorkspaceConfig(state.workspaceConfig || null);
+        if (state.workspaceConfig?.backendUrl && !state.workspaceConfig?.isPaired) {
+          setBackendUrlInput(state.workspaceConfig.backendUrl);
+        }
       });
       window.electronAPI.getDiagnostics().then(setDiagnostics);
       
@@ -390,7 +395,7 @@ export default function App() {
                   type="text"
                   value={backendUrlInput}
                   onChange={(e) => setBackendUrlInput(e.target.value)}
-                  placeholder="https://fluxa8.vercel.app"
+                  placeholder="https://fluxa16.vercel.app"
                   className="w-full bg-[#111624] border border-[#1c2438] rounded-xl px-4 py-3 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-cyan-500/50 transition-all focus:ring-1 focus:ring-cyan-500/20"
                 />
               </div>
@@ -1152,7 +1157,7 @@ export default function App() {
 
                   <div className="space-y-1">
                     <label className="text-[10px] font-black uppercase tracking-widest text-slate-500">Gateway URL</label>
-                    <p className="font-mono text-cyan-400">{workspaceConfig.backendUrl || 'https://fluxa8.vercel.app'}</p>
+                    <p className="font-mono text-cyan-400">{workspaceConfig.backendUrl || 'https://fluxa16.vercel.app'}</p>
                   </div>
 
                   <div className="col-span-1 md:col-span-2 space-y-1">

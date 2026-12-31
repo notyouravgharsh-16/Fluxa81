@@ -38,8 +38,18 @@ fun selectTargetPrinter(
     if (hasExplicitTarget) {
         val matched = printers.firstOrNull { !targetPrinterId.isNullOrBlank() && it.id == targetPrinterId }
             ?: printers.firstOrNull { !targetMacAddress.isNullOrBlank() && it.macAddress.equals(targetMacAddress, ignoreCase = true) }
-            ?: printers.firstOrNull { !targetIpAddress.isNullOrBlank() && it.ipAddress == targetIpAddress }
-            ?: printers.firstOrNull { hasExplicitName && it.name == preferredName }
+            ?: printers.firstOrNull {
+                if (targetIpAddress.isNullOrBlank()) return@firstOrNull false
+                val targetNorm = targetIpAddress.trim()
+                val targetHost = targetNorm.substringBefore(':')
+                val targetPort = targetNorm.substringAfter(':', "").toIntOrNull()
+                if (targetPort != null) {
+                    it.ipAddress.equals(targetHost, ignoreCase = true) && it.port == targetPort
+                } else {
+                    it.ipAddress.equals(targetNorm, ignoreCase = true)
+                }
+            }
+            ?: printers.firstOrNull { hasExplicitName && it.name.equals(preferredName, ignoreCase = true) }
             ?: return PrinterSelectionOutcome.Unavailable(
                 errorCode = "PRINTER_NOT_FOUND",
                 reason = "Target printer (${preferredName ?: targetPrinterId ?: targetMacAddress ?: targetIpAddress}) is not currently discovered"

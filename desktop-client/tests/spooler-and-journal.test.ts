@@ -8,6 +8,8 @@ import { buildSumatraPrintArgs, resolveAsarUnpackedPath } from '../src/print-eng
 import {
   escapePsSingleQuote,
   isValidPageRange,
+  migrateLegacyBackendUrl,
+  redactUrlForLog,
   sanitizeLogMessage,
   sanitizePrinterUpdate,
   validateBackendUrl,
@@ -219,7 +221,14 @@ describe('Windows spooler monitoring, journal anti-duplicate protection & print 
     assert.equal(escapePsSingleQuote("Bob's Printer"), "Bob''s Printer");
     assert.equal(isValidPageRange('1-3, 5'), true);
     assert.equal(isValidPageRange('1-3; rm -rf'), false);
-    assert.equal(validateBackendUrl('https://fluxa8.vercel.app///'), 'https://fluxa8.vercel.app');
+    assert.equal(validateBackendUrl('https://fluxa16.vercel.app///'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://fluxa8.vercel.app'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://fluxa8.vercel.app/'), 'https://fluxa16.vercel.app');
+    assert.equal(migrateLegacyBackendUrl('https://custom.example.com'), 'https://custom.example.com');
+    assert.equal(
+      redactUrlForLog('https://fluxa16.vercel.app/api/files/download?fileId=1&signature=abc&key=k&token=t#frag'),
+      'https://fluxa16.vercel.app/api/files/download'
+    );
     assert.throws(() => validateBackendUrl('file:///etc/passwd'));
 
     const scrubbed = sanitizeLogMessage('GET https://x/f?token=abc&signature=xyz FLX-TOK-12345 Bearer secretJwt');

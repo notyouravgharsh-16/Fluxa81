@@ -47,7 +47,7 @@ const targetFunction = `async function submitLocalJob(job: any) {
       addLog(\`Job \${job.id} completed on \${targetPrinter.name}\`, 'success');
       
       const token = store.get('workspaceToken', '') as string;
-      const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app') as string;
+      const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa16.vercel.app') as string;
       if (token) {
         fetch(\`\${backendUrl}/api/v1/connector/jobs/\${job.id}/status\`, {
           method: 'POST',
@@ -132,7 +132,7 @@ const replacementFunction = `async function submitLocalJob(job: any) {
       addLog(\`Job \${job.id} completed on \${targetPrinter.name}\`, 'success');
       
       const token = store.get('workspaceToken', '') as string;
-      const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app') as string;
+      const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa16.vercel.app') as string;
       if (token) {
         fetch(\`\${backendUrl}/api/v1/connector/jobs/\${job.id}/status\`, {
           method: 'POST',
@@ -145,7 +145,7 @@ const replacementFunction = `async function submitLocalJob(job: any) {
        addLog(\`Job \${job.id} failed to print on \${targetPrinter.name}: \${e.message}\`, 'error');
        
        const token = store.get('workspaceToken', '') as string;
-       const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app') as string;
+       const backendUrl = store.get('backendUrl', process.env.FLUXA_API_URL || 'https://fluxa16.vercel.app') as string;
        if (token) {
          fetch(\`\${backendUrl}/api/v1/connector/jobs/\${job.id}/status\`, {
            method: 'POST',

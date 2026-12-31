@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.fluxa.connector.util.DiagnosticLogger
+import java.net.URI
+import java.util.Locale
 import java.util.UUID
 
 class SecureStorage(context: Context) {
@@ -32,6 +34,31 @@ class SecureStorage(context: Context) {
                 details = "Falling back to private unencrypted SharedPreferences: ${e.javaClass.simpleName}: ${e.message}"
             )
             context.getSharedPreferences(PREFS_FALLBACK_FILENAME, Context.MODE_PRIVATE)
+        }
+
+        migrateLegacyBackendUrl()
+    }
+
+    private fun migrateLegacyBackendUrl() {
+        val current = prefs.getString(KEY_BACKEND_URL, null)
+        if (!current.isNullOrBlank()) {
+            val migrated = migrateLegacyUrlIfNeeded(current)
+            if (migrated != current) {
+                prefs.edit()
+                    .putString(KEY_BACKEND_URL, migrated)
+                    .putBoolean(KEY_LEGACY_URL_MIGRATED, true)
+                    .apply()
+                DiagnosticLogger.log(
+                    level = DiagnosticLogger.Level.INFO,
+                    component = "SecureStorage",
+                    event = "BACKEND_URL_MIGRATED",
+                    details = "Migrated persisted backend URL from legacy host $LEGACY_BACKEND_HOST to $migrated"
+                )
+                return
+            }
+        }
+        if (!prefs.getBoolean(KEY_LEGACY_URL_MIGRATED, false)) {
+            prefs.edit().putBoolean(KEY_LEGACY_URL_MIGRATED, true).apply()
         }
     }
 
@@ -99,7 +126,8 @@ class SecureStorage(context: Context) {
     companion object {
         private const val PREFS_FILENAME = "fluxa_encrypted_prefs"
         private const val PREFS_FALLBACK_FILENAME = "fluxa_standard_prefs"
-        private const val DEFAULT_BACKEND_URL = "https://fluxa8.vercel.app"
+        const val DEFAULT_BACKEND_URL = "https://fluxa16.vercel.app"
+        const val LEGACY_BACKEND_HOST = "fluxa8.vercel.app"
 
         private const val KEY_WORKSPACE_TOKEN = "key_workspace_token"
         private const val KEY_ORG_ID = "key_org_id"
@@ -108,5 +136,21 @@ class SecureStorage(context: Context) {
         private const val KEY_CONNECTOR_ID = "key_connector_id"
         private const val KEY_LAST_SYNC = "key_last_sync"
         private const val KEY_USE_SYSTEM_PRINT_SERVICE = "key_use_system_print_service"
+        private const val KEY_LEGACY_URL_MIGRATED = "key_legacy_url_migrated_fluxa16"
+
+        internal fun migrateLegacyUrlIfNeeded(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return raw
+            val parsedHost = try {
+                URI(trimmed).host?.lowercase(Locale.ROOT)
+            } catch (_: Exception) {
+                null
+            }
+            return if (parsedHost == LEGACY_BACKEND_HOST) {
+                DEFAULT_BACKEND_URL
+            } else {
+                raw
+            }
+        }
     }
 }

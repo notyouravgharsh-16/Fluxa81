@@ -92,11 +92,38 @@ class NetworkConnectorRepository(
     )
     override val connectionStatus: Flow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
+    private fun resolveDeviceHostname(): String {
+        return try {
+            val manufacturer = android.os.Build.MANUFACTURER?.trim().orEmpty()
+            val model = android.os.Build.MODEL?.trim().orEmpty()
+            val combined = when {
+                model.isNotEmpty() && manufacturer.isNotEmpty() && !model.startsWith(manufacturer, ignoreCase = true) ->
+                    "$manufacturer $model"
+                model.isNotEmpty() -> model
+                manufacturer.isNotEmpty() -> manufacturer
+                else -> "Android-Terminal"
+            }
+            combined.replace(Regex("\\s+"), "-")
+        } catch (_: Throwable) {
+            "Android-Terminal"
+        }
+    }
+
+    private fun resolveDeviceIpAddress(): String {
+        return try {
+            AndroidPrinterDiscoveryRepository.resolveLocalIpAddress(context).orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private val _connectorInfo = MutableStateFlow(
         ConnectorInfo(
             connectorId = storage.connectorId,
             organizationId = storage.organizationId ?: "",
             organizationName = storage.organizationName ?: "FLUXA Workspace",
+            hostname = resolveDeviceHostname(),
+            ipAddress = resolveDeviceIpAddress(),
             backendUrl = storage.backendUrl,
             lastSyncTimestamp = storage.lastSyncTimestamp
         )
@@ -109,6 +136,8 @@ class NetworkConnectorRepository(
 
     private val _printers = MutableStateFlow<List<PrinterDeviceItem>>(emptyList())
     override val printers: Flow<List<PrinterDeviceItem>> = _printers.asStateFlow()
+
+    override val discoveryWarning: Flow<String?> = printerDiscovery.discoveryWarning
 
     private val _activityLogs = MutableStateFlow<List<LogEntryItem>>(emptyList())
     override val activityLogs: Flow<List<LogEntryItem>> = _activityLogs.asStateFlow()
@@ -205,6 +234,8 @@ class NetworkConnectorRepository(
                         connectorId = storage.connectorId,
                         organizationId = body.organizationId,
                         organizationName = orgName,
+                        hostname = resolveDeviceHostname(),
+                        ipAddress = resolveDeviceIpAddress(),
                         backendUrl = cleanUrl,
                         lastSyncTimestamp = System.currentTimeMillis()
                     )
@@ -257,6 +288,47 @@ class NetworkConnectorRepository(
 
     override suspend fun configurePrinter(printerId: String, protocol: PrinterProtocol, rasterWidthDots: Int): Result<Unit> =
         printerDiscovery.configurePrinter(printerId, protocol, rasterWidthDots)
+
+    override suspend fun addOrUpdateManualPrinter(
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String?,
+        existingId: String?
+    ): Result<PrinterDeviceItem> {
+        val result = printerDiscovery.addOrUpdateManualPrinter(host, protocol, port, displayName, existingId)
+        result.onSuccess { device ->
+            addLog(
+                LogLevel.INFO,
+                "Printer",
+                "Saved manual printer '${device.name}' (${device.ipAddress}:${device.port}, protocol=${device.protocol.name}, status=${device.status.name})",
+                printerId = device.id,
+                transport = device.connectionType.name
+            )
+            if (storage.isPaired()) {
+                scope.launch { syncCloudNow() }
+            }
+        }.onFailure { err ->
+            addLog(
+                LogLevel.WARN,
+                "Printer",
+                "Failed to save manual printer ($host:$port): ${err.message}",
+                errorCategory = "MANUAL_PRINTER"
+            )
+        }
+        return result
+    }
+
+    override suspend fun removeManualPrinter(printerId: String): Result<Unit> {
+        val result = printerDiscovery.removeManualPrinter(printerId)
+        result.onSuccess {
+            addLog(LogLevel.INFO, "Printer", "Removed manual printer $printerId", printerId = printerId)
+            if (storage.isPaired()) {
+                scope.launch { syncCloudNow() }
+            }
+        }
+        return result
+    }
 
     override suspend fun setUseSystemPrintService(enabled: Boolean): Result<Unit> {
         storage.useSystemPrintService = enabled
@@ -341,10 +413,16 @@ class NetworkConnectorRepository(
             return@withLock try {
                 val printerDtos = _printers.value.map { toPrinterHeartbeatDto(it) }
 
+                val liveHostname = resolveDeviceHostname()
+                val liveIp = resolveDeviceIpAddress()
+                if (liveHostname != _connectorInfo.value.hostname || liveIp != _connectorInfo.value.ipAddress) {
+                    _connectorInfo.update { it.copy(hostname = liveHostname, ipAddress = liveIp) }
+                }
+
                 val request = CompositeHeartbeatRequest(
                     connectorId = storage.connectorId,
-                    hostname = _connectorInfo.value.hostname,
-                    ipAddress = _connectorInfo.value.ipAddress,
+                    hostname = liveHostname,
+                    ipAddress = liveIp,
                     version = _connectorInfo.value.version,
                     status = "ONLINE",
                     printers = printerDtos

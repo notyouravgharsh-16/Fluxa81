@@ -27,6 +27,8 @@ import {
   toLogicalPrinter,
 } from './printer-discovery';
 import {
+  DEFAULT_BACKEND_URL,
+  migrateLegacyBackendUrl,
   redact,
   sanitizeFileSegment,
   sanitizeLogMessage,
@@ -67,7 +69,7 @@ const store = new Store<ConnectorStore>({
     connectorId: crypto.randomUUID(),
     connectorStatus: 'STARTING',
     lastSync: '',
-    backendUrl: process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app',
+    backendUrl: process.env.FLUXA_API_URL || DEFAULT_BACKEND_URL,
   },
 });
 
@@ -1272,6 +1274,15 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  // One-time migration for persisted configs still referencing legacy fluxa8.vercel.app host
+  const persistedUrl = getStoreValue('backendUrl');
+  if (persistedUrl) {
+    const migratedUrl = migrateLegacyBackendUrl(persistedUrl);
+    if (migratedUrl !== persistedUrl) {
+      setStoreValue('backendUrl', migratedUrl);
+      addLog(`Migrated legacy backend URL to ${migratedUrl}`, 'info', 'System', 'Migrated');
+    }
+  }
   journal = new JobJournal(getJournalPath());
   await cleanupStaleTempFiles(getTempRoot());
   await reconcileJobs();
@@ -1305,7 +1316,7 @@ ipcMain.handle('pair-workspace', async (_e, config: { token?: string; backendUrl
   const token = String(config.token || '').trim();
   if (!token) throw new Error('Workspace Token is required.');
   const backendUrl = validateBackendUrl(
-    config.backendUrl || process.env.FLUXA_API_URL || 'https://fluxa8.vercel.app'
+    config.backendUrl || process.env.FLUXA_API_URL || DEFAULT_BACKEND_URL
   );
   const connectorId = getStoreValue('connectorId');
 

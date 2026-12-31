@@ -85,11 +85,11 @@ data class ConnectorInfo(
     val connectorId: String,
     val organizationId: String,
     val organizationName: String,
-    val hostname: String = "Android-Terminal-01",
-    val ipAddress: String = "192.168.1.45",
+    val hostname: String = "Android-Terminal",
+    val ipAddress: String = "",
     val version: String = "1.0.0",
     val uptimeSeconds: Long = 3600L,
-    val backendUrl: String = "https://fluxa8.vercel.app",
+    val backendUrl: String = "https://fluxa16.vercel.app",
     val lastSyncTimestamp: Long = System.currentTimeMillis()
 )
 
@@ -167,7 +167,8 @@ data class PrinterDeviceItem(
     val usbVendorId: Int? = null,
     val usbProductId: Int? = null,
     val usbSerialNumber: String? = null,
-    val capabilities: com.fluxa.connector.domain.printer.PrinterCapabilities? = null
+    val capabilities: com.fluxa.connector.domain.printer.PrinterCapabilities? = null,
+    val isManual: Boolean = false
 )
 
 data class LogEntryItem(

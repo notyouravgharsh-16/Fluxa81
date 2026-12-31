@@ -10,7 +10,7 @@ object MockDataProvider {
             organizationId = "org_fluxa_central_hub_01",
             organizationName = "Central Apex Print Shop",
             version = "1.0.0-PROD",
-            backendUrl = "https://fluxa8.vercel.app",
+            backendUrl = "https://fluxa16.vercel.app",
             hostname = "POS-Terminal-Counter-A",
             ipAddress = "192.168.1.142",
             lastSyncTimestamp = System.currentTimeMillis() - 2000,

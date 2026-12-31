@@ -4,6 +4,7 @@ import com.fluxa.connector.domain.model.PrinterConnectionType
 import com.fluxa.connector.domain.model.PrinterDeviceItem
 import com.fluxa.connector.domain.model.PrinterStatus
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import java.io.File
 
 data class PrinterCapabilities(
@@ -82,11 +83,22 @@ interface PrinterEngine {
 interface PrinterDiscoveryRepository {
     val discoveredPrinters: Flow<List<PrinterDeviceItem>>
     val defaultPrinter: Flow<PrinterDeviceItem?>
+    val discoveryWarning: Flow<String?> get() = flowOf(null)
 
     suspend fun scanPrinters(): Result<List<PrinterDeviceItem>>
     suspend fun setDefaultPrinter(printerId: String): Result<Unit>
     suspend fun configurePrinter(printerId: String, protocol: PrinterProtocol, rasterWidthDots: Int): Result<Unit> =
         Result.failure(UnsupportedOperationException("Printer configuration is not supported by this repository"))
+    suspend fun addOrUpdateManualPrinter(
+        host: String,
+        protocol: PrinterProtocol,
+        port: Int,
+        displayName: String? = null,
+        existingId: String? = null
+    ): Result<PrinterDeviceItem> =
+        Result.failure(UnsupportedOperationException("Manual printer management is not supported by this repository"))
+    suspend fun removeManualPrinter(printerId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Manual printer management is not supported by this repository"))
     suspend fun getPrinterById(printerId: String): PrinterDeviceItem?
     suspend fun testConnection(printer: PrinterDeviceItem): Result<PrinterStatus>
 }

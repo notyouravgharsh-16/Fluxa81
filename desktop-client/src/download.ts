@@ -4,7 +4,7 @@ import * as fsPromises from 'fs/promises';
 import * as path from 'path';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { sanitizeFileSegment, sanitizeLogMessage } from './security';
+import { DEFAULT_BACKEND_URL, redactUrlForLog, sanitizeFileSegment, sanitizeLogMessage } from './security';
 
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MiB
 const ALLOWED_MIME_TYPES = new Set([
@@ -35,9 +35,45 @@ export interface DownloadFileResult {
   error?: string;
   httpStatus?: number;
   contentType?: string;
+  url?: string;
+  bodySnippet?: string;
   size?: number;
   sha256?: string;
   checksumVerified?: boolean;
+}
+
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function readSanitizedBodySnippet(response: Response, maxChars = 200): Promise<string> {
+  if (!response.body) return '';
+  const reader = (response.body as import('node:stream/web').ReadableStream<Uint8Array>).getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const maxBytes = 2048;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      chunks.push(Buffer.from(value));
+      total += value.byteLength;
+    }
+  } catch {
+    // Best-effort snippet extraction on rejected response
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const text = Buffer.concat(chunks).toString('utf8').replace(/\s+/g, ' ').trim();
+  return sanitizeLogMessage(text).slice(0, maxChars);
+}
+
+function isSameOrigin(targetUrl: string, backendUrl?: string): boolean {
+  if (!backendUrl) return true;
+  try {
+    return new URL(targetUrl).origin === new URL(backendUrl).origin;
+  } catch {
+    return false;
+  }
 }
 
 export function getJobTempDir(tempRoot: string, jobId: string): string {
@@ -145,7 +181,7 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
 
   let downloadUrl = url;
   if (downloadUrl.startsWith('/')) {
-    const base = (backendUrl || 'https://fluxa8.vercel.app').replace(/\/+$/, '');
+    const base = (backendUrl || DEFAULT_BACKEND_URL).replace(/\/+$/, '');
     downloadUrl = `${base}${downloadUrl}`;
   }
 
@@ -169,29 +205,87 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
   try {
     log('[TRACE_CLIENT_DOWNLOAD] CONNECTOR_DOWNLOAD_STARTED', 'info', {
       jobId,
-      url: sanitizeLogMessage(downloadUrl),
+      url: redactUrlForLog(downloadUrl),
     });
 
-    const headers: Record<string, string> = {};
-    let sameOriginAsBackend = true;
-    if (backendUrl) {
-      try {
-        const targetOrigin = new URL(downloadUrl).origin;
-        const backendOrigin = new URL(backendUrl).origin;
-        sameOriginAsBackend = targetOrigin === backendOrigin;
-      } catch {
-        sameOriginAsBackend = false;
+    let currentUrl = downloadUrl;
+    let response: Response | null = null;
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      const headers: Record<string, string> = {};
+      if (isSameOrigin(currentUrl, backendUrl)) {
+        if (apiKey) headers['x-api-key'] = apiKey;
+        if (connectorId) {
+          headers['x-connector-id'] = connectorId;
+          headers['x-terminal-id'] = connectorId;
+        }
       }
-    }
-    if (sameOriginAsBackend) {
-      if (apiKey) headers['x-api-key'] = apiKey;
-      if (connectorId) {
-        headers['x-connector-id'] = connectorId;
-        headers['x-terminal-id'] = connectorId;
+
+      const res = await fetchImpl(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const location = res.headers.get('location');
+        if (!location) {
+          const bodySnippet = await readSanitizedBodySnippet(res, 200);
+          const redactedUrl = redactUrlForLog(currentUrl);
+          log('DOWNLOAD_REJECTED: Redirect missing Location header', 'error', {
+            jobId,
+            httpStatus: res.status,
+            contentType: (res.headers.get('content-type') || '').trim(),
+            url: redactedUrl,
+            bodySnippet,
+          });
+          return {
+            success: false,
+            error: `DOCUMENT_DOWNLOAD_HTTP_${res.status}`,
+            httpStatus: res.status,
+            contentType: (res.headers.get('content-type') || '').trim(),
+            url: redactedUrl,
+            bodySnippet,
+          };
+        }
+        if (hop === MAX_REDIRECT_HOPS) {
+          const redactedUrl = redactUrlForLog(currentUrl);
+          await res.body?.cancel().catch(() => {});
+          log('DOWNLOAD_REJECTED: Too many redirects', 'error', {
+            jobId,
+            httpStatus: res.status,
+            url: redactedUrl,
+          });
+          return {
+            success: false,
+            error: 'DOCUMENT_DOWNLOAD_TOO_MANY_REDIRECTS',
+            httpStatus: res.status,
+            url: redactedUrl,
+          };
+        }
+        await res.body?.cancel().catch(() => {});
+        const nextUrl = new URL(location, currentUrl).toString();
+        const sameOriginNext = isSameOrigin(nextUrl, backendUrl);
+        if (!sameOriginNext) {
+          log('DOWNLOAD_REDIRECT_CROSS_ORIGIN: Stripping connector auth headers', 'info', {
+            jobId,
+            httpStatus: res.status,
+            fromUrl: redactUrlForLog(currentUrl),
+            toUrl: redactUrlForLog(nextUrl),
+          });
+        }
+        currentUrl = nextUrl;
+        continue;
       }
+
+      response = res;
+      break;
     }
 
-    const response = await fetchImpl(downloadUrl, { headers, signal: controller.signal });
+    if (!response) {
+      return { success: false, error: 'DOCUMENT_DOWNLOAD_NETWORK_ERROR' };
+    }
+
+    const redactedUrl = redactUrlForLog(currentUrl);
     const httpStatus = response.status;
     const contentType = (response.headers.get('content-type') || 'application/octet-stream').trim();
     const responseMime = contentType.split(';', 1)[0].trim().toLowerCase();
@@ -199,7 +293,22 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
     const headerShaRaw = response.headers.get('x-content-sha256');
 
     if (!response.ok) {
-      return { success: false, error: `DOCUMENT_DOWNLOAD_HTTP_${httpStatus}`, httpStatus, contentType };
+      const bodySnippet = await readSanitizedBodySnippet(response, 200);
+      log(`DOWNLOAD_REJECTED: Non-OK HTTP status ${httpStatus}`, 'error', {
+        jobId,
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      });
+      return {
+        success: false,
+        error: `DOCUMENT_DOWNLOAD_HTTP_${httpStatus}`,
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      };
     }
 
     if (
@@ -207,17 +316,60 @@ export async function downloadAndVerifyFile(options: DownloadFileOptions): Promi
       responseMime === 'application/xml' ||
       responseMime === 'text/xml'
     ) {
-      return { success: false, error: `DOCUMENT_DOWNLOAD_INVALID_CONTENT_TYPE`, httpStatus, contentType };
+      const bodySnippet = await readSanitizedBodySnippet(response, 200);
+      log('DOWNLOAD_REJECTED: Unexpected text/xml content-type', 'error', {
+        jobId,
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      });
+      return {
+        success: false,
+        error: 'DOCUMENT_DOWNLOAD_INVALID_CONTENT_TYPE',
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      };
     }
 
     if (responseMime.includes('text/html') || responseMime.includes('application/json')) {
-      log('DOWNLOAD_REJECTED: Unexpected error payload content-type', 'error', { jobId, contentType, httpStatus });
-      return { success: false, error: 'DOCUMENT_INVALID_CONTENT_TYPE', httpStatus, contentType };
+      const bodySnippet = await readSanitizedBodySnippet(response, 200);
+      log('DOWNLOAD_REJECTED: Unexpected error payload content-type', 'error', {
+        jobId,
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      });
+      return {
+        success: false,
+        error: 'DOCUMENT_INVALID_CONTENT_TYPE',
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      };
     }
 
     if (!ALLOWED_MIME_TYPES.has(responseMime) && !responseMime.startsWith('image/')) {
-      log('DOWNLOAD_REJECTED: Disallowed binary content-type', 'error', { jobId, contentType, httpStatus });
-      return { success: false, error: 'DOCUMENT_INVALID_CONTENT_TYPE', httpStatus, contentType };
+      const bodySnippet = await readSanitizedBodySnippet(response, 200);
+      log('DOWNLOAD_REJECTED: Disallowed binary content-type', 'error', {
+        jobId,
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      });
+      return {
+        success: false,
+        error: 'DOCUMENT_INVALID_CONTENT_TYPE',
+        httpStatus,
+        contentType,
+        url: redactedUrl,
+        bodySnippet,
+      };
     }
 
     if (contentLengthHeader > MAX_FILE_SIZE_BYTES) {

@@ -171,18 +171,11 @@ export function isVirtualNonPhysicalPrinter(info: SystemPrinterInfo): boolean {
   );
 }
 
-export function parseWindowsPrintersJson(rawJson: string): SystemPrinterInfo[] {
+export function parseWindowsPrintersJsonStrict(rawJson: string): SystemPrinterInfo[] {
   const trimmed = rawJson.trim();
   if (!trimmed) return [];
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (err: any) {
-    console.warn('[printer-discovery] Failed to parse PowerShell printer JSON:', err?.message || err);
-    return [];
-  }
-
+  const parsed: unknown = JSON.parse(trimmed);
   const list = Array.isArray(parsed) ? parsed : [parsed];
   const results: SystemPrinterInfo[] = [];
 
@@ -211,6 +204,63 @@ export function parseWindowsPrintersJson(rawJson: string): SystemPrinterInfo[] {
   return results;
 }
 
+export function parseWindowsPrintersJson(rawJson: string): SystemPrinterInfo[] {
+  try {
+    return parseWindowsPrintersJsonStrict(rawJson);
+  } catch (err: any) {
+    console.warn('[printer-discovery] Failed to parse PowerShell printer JSON:', err?.message || err);
+    throw new Error(`MALFORMED_PRINTER_JSON: ${err?.message || String(err)}`);
+  }
+}
+
+export function stripPowerShellClixml(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/#< CLIXML[\s\S]*?<\/Objs>/gi, '')
+    .trim();
+}
+
+export function buildGetPrinterPowerShellScript(): string {
+  return `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$printers = @(Get-Printer | ForEach-Object {
+  $p = $_
+  $cfg = $null
+  try { $cfg = Get-PrintConfiguration -PrinterName $p.Name -ErrorAction SilentlyContinue } catch {}
+  $cim = $null
+  $escapedName = $p.Name -replace "'", "''"
+  try { $cim = Get-CimInstance -ClassName Win32_Printer -Filter ("Name='" + $escapedName + "'") -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+  $isDefault = $false
+  if ($cim) { $isDefault = [bool]$cim.Default }
+  $workOffline = $false
+  if ($cim) { $workOffline = [bool]$cim.WorkOffline }
+  $supportsColor = $null
+  if ($cfg -and $null -ne $cfg.Color) { $supportsColor = [bool]$cfg.Color }
+  $duplexMode = $null
+  if ($cfg -and $cfg.DuplexingMode) { $duplexMode = [string]$cfg.DuplexingMode }
+  $paperSize = $null
+  if ($cfg -and $cfg.PaperSize) { $paperSize = [string]$cfg.PaperSize }
+  [PSCustomObject]@{
+    Name = $p.Name
+    DriverName = $p.DriverName
+    PortName = $p.PortName
+    PrinterStatus = [int]$p.PrinterStatus
+    Shared = [bool]$p.Shared
+    Type = [string]$p.Type
+    Default = $isDefault
+    Comment = $p.Comment
+    Location = $p.Location
+    WorkOffline = $workOffline
+    Color = $supportsColor
+    DuplexingMode = $duplexMode
+    PaperSize = $paperSize
+  }
+})
+$printers | ConvertTo-Json -Depth 3 -Compress
+`;
+}
+
 export async function queryWindowsPrintersViaPowerShell(timeoutMs = 10000): Promise<{
   ok: boolean;
   printers: SystemPrinterInfo[];
@@ -220,32 +270,7 @@ export async function queryWindowsPrintersViaPowerShell(timeoutMs = 10000): Prom
     return { ok: false, printers: [], error: 'Not running on Windows.' };
   }
 
-  const script = `
-$ErrorActionPreference = 'Stop'
-$printers = Get-Printer | ForEach-Object {
-  $p = $_
-  $cfg = $null
-  try { $cfg = Get-PrintConfiguration -PrinterName $p.Name -ErrorAction SilentlyContinue } catch {}
-  $cim = $null
-  try { $cim = Get-CimInstance -ClassName Win32_Printer -Filter ("Name='" + ($p.Name -replace "'", "''") + "'") -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
-  [PSCustomObject]@{
-    Name = $p.Name
-    DriverName = $p.DriverName
-    PortName = $p.PortName
-    PrinterStatus = [int]$p.PrinterStatus
-    Shared = [bool]$p.Shared
-    Type = [string]$p.Type
-    Default = [bool](if ($cim) { $cim.Default } else { $false })
-    Comment = $p.Comment
-    Location = $p.Location
-    WorkOffline = [bool](if ($cim) { $cim.WorkOffline } else { $false })
-    Color = if ($cfg -and $null -ne $cfg.Color) { [bool]$cfg.Color } else { $null }
-    DuplexingMode = if ($cfg -and $cfg.DuplexingMode) { [string]$cfg.DuplexingMode } else { $null }
-    PaperSize = if ($cfg -and $cfg.PaperSize) { [string]$cfg.PaperSize } else { $null }
-  }
-}
-$printers | ConvertTo-Json -Depth 3 -Compress
-`;
+  const script = buildGetPrinterPowerShellScript();
 
   const encoded = encodePsCommand(script);
   return new Promise((resolve) => {
@@ -281,11 +306,29 @@ $printers | ConvertTo-Json -Depth 3 -Compress
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const cleanStderr = stripPowerShellClixml(stderr);
       if (code !== 0 && !stdout.trim()) {
-        resolve({ ok: false, printers: [], error: stderr.trim() || `PowerShell exited with code ${code}` });
+        resolve({ ok: false, printers: [], error: cleanStderr || `PowerShell exited with code ${code}` });
         return;
       }
-      resolve({ ok: true, printers: parseWindowsPrintersJson(stdout) });
+      if (!stdout.trim()) {
+        resolve({
+          ok: code === 0,
+          printers: [],
+          error: code === 0 ? undefined : (cleanStderr || `PowerShell exited with code ${code}`),
+        });
+        return;
+      }
+      try {
+        resolve({ ok: true, printers: parseWindowsPrintersJsonStrict(stdout) });
+      } catch (err: any) {
+        const snippet = stdout.replace(/\s+/g, ' ').trim().slice(0, 200);
+        resolve({
+          ok: false,
+          printers: [],
+          error: `Malformed Get-Printer JSON: ${err?.message || String(err)} (stdout: ${snippet}${cleanStderr ? `; stderr: ${cleanStderr.slice(0, 200)}` : ''})`,
+        });
+      }
     });
   });
 }
@@ -298,6 +341,7 @@ export async function queryPrinterSupportedPaperSizes(
   const escaped = escapePsSingleQuote(printerSystemName);
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
 $w = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'"
 if ($w -and $w.PrinterPaperNames) {
   $w.PrinterPaperNames | ConvertTo-Json -Compress
