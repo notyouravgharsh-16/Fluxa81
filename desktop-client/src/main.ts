@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import Store from 'electron-store';
 import { autoUpdater } from 'electron-updater';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import {
   cleanupJobTempDir,
   cleanupStaleTempFiles,
@@ -1067,6 +1068,80 @@ async function processJobOnPrinter(job: Job, targetPrinter: Printer): Promise<vo
   }
 }
 
+async function createDiagnosticTestPdf(destPath: string, title: string, printerName: string, connectorId: string): Promise<void> {
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([595.28, 841.89]); // A4
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  page.drawText('FLUXA Windows Connector — Diagnostic Test Page', {
+    x: 48,
+    y: 770,
+    size: 18,
+    font: fontBold,
+    color: rgb(0.05, 0.08, 0.14),
+  });
+  page.drawText(`Title: ${title}`, { x: 48, y: 730, size: 12, font });
+  page.drawText(`Printer: ${printerName}`, { x: 48, y: 710, size: 12, font });
+  page.drawText(`Connector ID: ${connectorId}`, { x: 48, y: 690, size: 12, font });
+  page.drawText(`Timestamp: ${new Date().toISOString()}`, { x: 48, y: 670, size: 12, font });
+  page.drawText('If you can read this page, local PDF rendering and Windows spooler dispatch succeeded.', {
+    x: 48,
+    y: 630,
+    size: 11,
+    font,
+    color: rgb(0.2, 0.25, 0.35),
+  });
+
+  const bytes = await pdfDoc.save();
+  await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+  await fs.promises.writeFile(destPath, bytes);
+}
+
+async function runLocalDiagnosticTestJob(job: Job, targetPrinter: Printer): Promise<void> {
+  const connectorId = getStoreValue('connectorId');
+  const tempRoot = getTempRoot();
+  const jobTempDir = getJobTempDir(tempRoot, job.id);
+  const safeJob = sanitizeFileSegment(job.id, 'test');
+  const docToken = `FLUXA_TEST_${safeJob}`;
+  const pdfPath = path.join(jobTempDir, `${docToken}.pdf`);
+
+  try {
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Processing', printerId: targetPrinter.id, printerSystemName: targetPrinter.systemName }));
+    await createDiagnosticTestPdf(pdfPath, job.title, targetPrinter.systemName, connectorId);
+    addLog(`Generated local diagnostic test PDF for "${targetPrinter.systemName}".`, 'info', 'TestPrint', 'OK', { jobId: job.id });
+
+    await executeWindowsSilentPrint(
+      {
+        jobId: job.id,
+        documentToken: docToken,
+        targetPrinterSystemName: targetPrinter.systemName,
+        readyPdfPath: pdfPath,
+        localFilePath: pdfPath,
+        mimeType: 'application/pdf',
+        copies: 1,
+        requiresColor: Boolean(job.requiresColor),
+        duplex: false,
+        paperSize: job.paperSize || 'A4',
+        orientation: 'PORTRAIT',
+        tempDir: jobTempDir,
+      },
+      app.getAppPath(),
+      (msg, type, details) => addLog(msg, type, 'TestPrint', type === 'error' ? 'Failed' : 'OK', details)
+    );
+
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Completed', errorCode: undefined, errorMessage: undefined }));
+    addLog(`Local diagnostic test job "${job.title}" sent to "${targetPrinter.systemName}".`, 'success', 'TestPrint', 'Completed', { jobId: job.id });
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    updateLocalJob(job.id, (j) => ({ ...j, status: 'Failed', errorCode: 'LOCAL_TEST_FAILED', errorMessage: msg }));
+    addLog(`Local diagnostic test job failed on "${targetPrinter.systemName}": ${msg}`, 'error', 'TestPrint', 'Failed', { jobId: job.id });
+  } finally {
+    await cleanupJobTempDir(tempRoot, job.id);
+    syncRendererState();
+  }
+}
+
 async function submitLocalJob(rawJob: any) {
   if (!rawJob || typeof rawJob !== 'object') {
     throw new Error('Invalid job payload.');
@@ -1122,6 +1197,19 @@ async function submitLocalJob(rawJob: any) {
       errorMessage: resolution.reason,
     }));
     addLog(`Job ${job.id} waiting (${resolution.errorCode}): ${resolution.reason}`, 'warn', 'Routing', 'Waiting');
+    return;
+  }
+
+  const isLocalTest = Boolean(rawJob.isLocalTest) || (!rawJob.id && !rawJob.documentUrl && (!rawJob.files || rawJob.files.length === 0));
+  if (isLocalTest) {
+    activeJobIds.add(job.id);
+    void serializeOnPrinter(resolution.printer.systemName, async () => {
+      try {
+        await runLocalDiagnosticTestJob(job, resolution.printer!);
+      } finally {
+        activeJobIds.delete(job.id);
+      }
+    });
     return;
   }
 

@@ -237,6 +237,7 @@ export default function App() {
     if (!window.electronAPI) return;
     window.electronAPI.submitJob({
       title: `Diagnostic Test Sheet #${Math.floor(Math.random() * 9000) + 1000}`,
+      isLocalTest: true,
       requiresColor: false,
       paperSize: 'A4',
       pages: 1,
